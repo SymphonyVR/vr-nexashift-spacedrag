@@ -93,6 +93,10 @@ cargo check --target x86_64-unknown-linux-gnu
 - [src/platform.rs](src/platform.rs) — Windows & Linux `#![no_std]` OS layer (DLL loading, high-res timers, shared memory, monotonic clock, process stats).
 - [manifest/](manifest/) — OpenVR action manifest, `.vrmanifest`, and default bindings for supported controllers.
 
+## Credits
+
+Developed by SymphonyVR, with initial planning by ChatGPT and AI development assistance from Orchestrator (Argon), Gemini 4 Hydrogen, and Orchestrator (Neon) in Antigravity.
+
 ## License
 
 [MIT](LICENSE)
