@@ -199,13 +199,23 @@ mod imp {
     const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
     const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
     const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const CREATE_ALWAYS: u32 = 2;
     const OPEN_EXISTING: u32 = 3;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
     const INVALID_HANDLE_VALUE: isize = -1;
     const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    const MEM_COMMIT: u32 = 0x0000_1000;
+    const MEM_RESERVE: u32 = 0x0000_2000;
+    const MEM_RELEASE: u32 = 0x0000_8000;
+    const PAGE_READWRITE: u32 = 0x04;
     const INFINITE: u32 = 0xFFFF_FFFF;
     const WAIT_OBJECT_0: u32 = 0;
     const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
@@ -360,6 +370,23 @@ mod imp {
             lpNumberOfBytesRead: *mut u32,
             lpOverlapped: *mut c_void,
         ) -> i32;
+        fn GetLastError() -> u32;
+        fn GetFileSizeEx(hFile: isize, lpFileSize: *mut i64) -> i32;
+        fn FlushFileBuffers(hFile: isize) -> i32;
+        fn DeleteFileW(lpFileName: *const u16) -> i32;
+        fn MoveFileExW(
+            lpExistingFileName: *const u16,
+            lpNewFileName: *const u16,
+            dwFlags: u32,
+        ) -> i32;
+        fn CreateDirectoryW(lpPathName: *const u16, lpSecurityAttributes: *const c_void) -> i32;
+        fn VirtualAlloc(
+            lpAddress: *mut c_void,
+            dwSize: usize,
+            flAllocationType: u32,
+            flProtect: u32,
+        ) -> *mut u8;
+        fn VirtualFree(lpAddress: *mut c_void, dwSize: usize, dwFreeType: u32) -> i32;
         fn GetFileAttributesW(lpFileName: *const u16) -> u32;
         fn GetFileAttributesExW(
             lpFileName: *const u16,
@@ -960,7 +987,163 @@ mod imp {
         }
     }
 
-    fn read_vrpath_file(out: &mut [u8]) -> Option<usize> {
+    pub fn is_vrserver_running() -> bool {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap == 0 {
+            return false;
+        }
+        let mut entry = ProcessEntry32W::default();
+        let mut found = false;
+        let mut has_item = unsafe { Process32FirstW(snap, &mut entry) != 0 };
+        while has_item {
+            if utf16_eq_ascii_ignore_case(&entry.sz_exe_file, b"vrserver.exe") {
+                found = true;
+                break;
+            }
+            entry.dw_size = core::mem::size_of::<ProcessEntry32W>() as u32;
+            has_item = unsafe { Process32NextW(snap, &mut entry) != 0 };
+        }
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+        found
+    }
+
+    pub fn with_scratch_buffer<F: FnOnce(&mut [u8])>(size: usize, f: F) {
+        if size == 0 {
+            return;
+        }
+        unsafe {
+            let ptr = VirtualAlloc(
+                core::ptr::null_mut(),
+                size,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            if ptr.is_null() {
+                return;
+            }
+            let slice = core::slice::from_raw_parts_mut(ptr, size);
+            f(slice);
+            let _ = VirtualFree(ptr.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    pub fn ensure_dir(path: &[u8]) -> bool {
+        let mut wide = [0u16; 520];
+        if utf8_nul_to_utf16(path, &mut wide).is_none() {
+            return false;
+        }
+        unsafe {
+            if CreateDirectoryW(wide.as_ptr(), core::ptr::null()) != 0 {
+                return true;
+            }
+            let attrs = GetFileAttributesW(wide.as_ptr());
+            attrs != INVALID_FILE_ATTRIBUTES
+        }
+    }
+
+    pub fn read_file_exact_checked(path: &[u8], out: &mut [u8]) -> Option<usize> {
+        let mut wide = [0u16; 520];
+        utf8_nul_to_utf16(path, &mut wide)?;
+        unsafe {
+            let h = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                0,
+            );
+            if h == INVALID_HANDLE_VALUE || h == 0 {
+                let err = GetLastError();
+                if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                    return Some(0);
+                }
+                return None;
+            }
+            let mut file_size = 0i64;
+            if GetFileSizeEx(h, &mut file_size) == 0 || file_size < 0 {
+                let _ = CloseHandle(h);
+                return None;
+            }
+            if (file_size as usize) > out.len() {
+                let _ = CloseHandle(h);
+                return None;
+            }
+            let expected = file_size as u32;
+            let mut read_bytes = 0u32;
+            let ok = ReadFile(
+                h,
+                out.as_mut_ptr(),
+                expected,
+                &mut read_bytes,
+                core::ptr::null_mut(),
+            );
+            let _ = CloseHandle(h);
+            if ok != 0 && read_bytes == expected {
+                Some(read_bytes as usize)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn write_file_atomic(path: &[u8], data: &[u8]) -> bool {
+        let mut tmp_path = StackBuf::<528>::new();
+        if !tmp_path.push_bytes(path) || !tmp_path.push_bytes(b".tmp") {
+            return false;
+        }
+        let mut wpath = [0u16; 520];
+        let mut wtmp = [0u16; 528];
+        if utf8_nul_to_utf16(path, &mut wpath).is_none()
+            || utf8_nul_to_utf16(tmp_path.as_bytes(), &mut wtmp).is_none()
+        {
+            return false;
+        }
+        unsafe {
+            let h = CreateFileW(
+                wtmp.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                core::ptr::null(),
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                0,
+            );
+            if h == INVALID_HANDLE_VALUE || h == 0 {
+                return false;
+            }
+            let mut written = 0u32;
+            let ok = WriteFile(
+                h,
+                data.as_ptr(),
+                data.len() as u32,
+                &mut written,
+                core::ptr::null_mut(),
+            );
+            let _ = FlushFileBuffers(h);
+            let _ = CloseHandle(h);
+            if ok == 0 || (written as usize) != data.len() {
+                let _ = DeleteFileW(wtmp.as_ptr());
+                return false;
+            }
+            if MoveFileExW(
+                wtmp.as_ptr(),
+                wpath.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            ) != 0
+            {
+                true
+            } else {
+                let _ = DeleteFileW(wtmp.as_ptr());
+                false
+            }
+        }
+    }
+
+    pub(super) fn read_vrpath_file(out: &mut [u8]) -> Option<usize> {
         let env_name: [u16; 13] = [
             b'L' as u16, b'O' as u16, b'C' as u16, b'A' as u16, b'L' as u16, b'A' as u16,
             b'P' as u16, b'P' as u16, b'D' as u16, b'A' as u16, b'T' as u16, b'A' as u16, 0,
@@ -1303,7 +1486,17 @@ mod imp {
     const RTLD_NOW: i32 = 2;
     const F_OK: i32 = 0;
     const O_RDONLY: i32 = 0;
+    const O_WRONLY: i32 = 1;
+    const O_CREAT: i32 = 0o100;
+    const O_TRUNC: i32 = 0o1000;
     const O_NONBLOCK_CLOEXEC: i32 = 0x0008_0800;
+    const ENOENT: i32 = 2;
+    const SEEK_SET: i32 = 0;
+    const SEEK_END: i32 = 2;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x20;
     const POLLIN: i16 = 1;
     const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
@@ -1336,10 +1529,24 @@ mod imp {
         fn getcwd(buf: *mut u8, size: usize) -> *mut u8;
         fn getenv(name: *const u8) -> *const u8;
         fn access(pathname: *const u8, mode: i32) -> i32;
-        fn open(pathname: *const u8, flags: i32) -> i32;
+        fn open(pathname: *const u8, flags: i32, ...) -> i32;
         fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
         fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+        fn fsync(fd: i32) -> i32;
         fn close(fd: i32) -> i32;
+        fn unlink(pathname: *const u8) -> i32;
+        fn rename(oldpath: *const u8, newpath: *const u8) -> i32;
+        fn mkdir(pathname: *const u8, mode: u32) -> i32;
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> i32;
+        fn __errno_location() -> *mut i32;
         fn signal(signum: i32, handler: usize) -> usize;
     }
 
@@ -1590,7 +1797,124 @@ mod imp {
         }
     }
 
-    fn read_vrpath_file(out: &mut [u8]) -> Option<usize> {
+    pub fn is_vrserver_running() -> bool {
+        true
+    }
+
+    pub fn with_scratch_buffer<F: FnOnce(&mut [u8])>(size: usize, f: F) {
+        if size == 0 {
+            return;
+        }
+        unsafe {
+            let ptr = mmap(
+                core::ptr::null_mut(),
+                size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if ptr.is_null() || ptr as isize == -1 {
+                return;
+            }
+            let slice = core::slice::from_raw_parts_mut(ptr.cast::<u8>(), size);
+            f(slice);
+            let _ = munmap(ptr, size);
+        }
+    }
+
+    fn path_to_cstr<const N: usize>(path: &[u8]) -> Option<StackBuf<N>> {
+        let mut buf = StackBuf::<N>::new();
+        if !buf.push_bytes(path) || !buf.push_cstr_end() {
+            return None;
+        }
+        Some(buf)
+    }
+
+    pub fn ensure_dir(path: &[u8]) -> bool {
+        let Some(cpath) = path_to_cstr::<520>(path) else {
+            return false;
+        };
+        unsafe {
+            if mkdir(cpath.as_bytes().as_ptr(), 0o755) == 0 {
+                return true;
+            }
+            access(cpath.as_bytes().as_ptr(), F_OK) == 0
+        }
+    }
+
+    pub fn read_file_exact_checked(path: &[u8], out: &mut [u8]) -> Option<usize> {
+        let cpath = path_to_cstr::<520>(path)?;
+        unsafe {
+            let fd = open(cpath.as_bytes().as_ptr(), O_RDONLY, 0);
+            if fd < 0 {
+                if *__errno_location() == ENOENT {
+                    return Some(0);
+                }
+                return None;
+            }
+            let file_size = lseek(fd, 0, SEEK_END);
+            if file_size < 0 || (file_size as usize) > out.len() {
+                let _ = close(fd);
+                return None;
+            }
+            if lseek(fd, 0, SEEK_SET) < 0 {
+                let _ = close(fd);
+                return None;
+            }
+            let expected = file_size as usize;
+            let mut total = 0usize;
+            while total < expected {
+                let n = read(
+                    fd,
+                    out[total..expected].as_mut_ptr().cast(),
+                    expected - total,
+                );
+                if n <= 0 {
+                    let _ = close(fd);
+                    return None;
+                }
+                total += n as usize;
+            }
+            let _ = close(fd);
+            Some(total)
+        }
+    }
+
+    pub fn write_file_atomic(path: &[u8], data: &[u8]) -> bool {
+        let Some(cpath) = path_to_cstr::<520>(path) else {
+            return false;
+        };
+        let mut tmp = StackBuf::<528>::new();
+        if !tmp.push_bytes(path) || !tmp.push_bytes(b".tmp") || !tmp.push_cstr_end() {
+            return false;
+        }
+        unsafe {
+            let fd = open(
+                tmp.as_bytes().as_ptr(),
+                O_WRONLY | O_CREAT | O_TRUNC,
+                0o644,
+            );
+            if fd < 0 {
+                return false;
+            }
+            let n = write(fd, data.as_ptr().cast(), data.len());
+            let _ = fsync(fd);
+            let _ = close(fd);
+            if n < 0 || (n as usize) != data.len() {
+                let _ = unlink(tmp.as_bytes().as_ptr());
+                return false;
+            }
+            if rename(tmp.as_bytes().as_ptr(), cpath.as_bytes().as_ptr()) == 0 {
+                true
+            } else {
+                let _ = unlink(tmp.as_bytes().as_ptr());
+                false
+            }
+        }
+    }
+
+    pub(super) fn read_vrpath_file(out: &mut [u8]) -> Option<usize> {
         let mut vrpath = StackBuf::<520>::new();
         let xdg = unsafe { getenv(b"XDG_CONFIG_HOME\0".as_ptr()) };
         if !xdg.is_null() {
@@ -1827,12 +2151,28 @@ mod imp {
     }
 }
 
+pub const PATH_SEP: char = if cfg!(target_os = "windows") { '\\' } else { '/' };
+
+pub fn get_steamvr_config_dir(out: &mut StackBuf<520>) -> bool {
+    let mut file_buf = [0u8; 4096];
+    let Some(read_len) = imp::read_vrpath_file(&mut file_buf) else {
+        return false;
+    };
+    let mut cfg_buf = [0u8; 512];
+    let Some(cfg) = parse_vrpath_config(&file_buf[..read_len], &mut cfg_buf) else {
+        return false;
+    };
+    out.clear();
+    out.push_bytes(cfg)
+}
+
 pub use imp::{
     DynamicLibrary, MappedReadOnlyShm, MonotonicClock, ProcessWaitHandle, ReactiveWaiter, abort,
-    command_line_has_flag, exit_process, find_connected_vrserver_shm, install_signal_handlers,
-    load_openvr_library, open_property_container_shm, query_chaperone_file_stamp,
-    query_process_stats, resolve_action_manifest_path, resolve_vrmanifest_path, write_stderr,
-    write_stdout,
+    command_line_has_flag, ensure_dir, exit_process, find_connected_vrserver_shm,
+    install_signal_handlers, is_vrserver_running, load_openvr_library, open_property_container_shm,
+    query_chaperone_file_stamp, query_process_stats, read_file_exact_checked,
+    resolve_action_manifest_path, resolve_vrmanifest_path, with_scratch_buffer, write_file_atomic,
+    write_stderr, write_stdout,
 };
 
 #[cfg(test)]

@@ -4,15 +4,18 @@
 use core::fmt::Write;
 
 use nexashift::math::{HmdMatrix34_t, SimdMath, Vec3};
-use nexashift::openvr::{OpenVrError, OpenVrSession, ShmMonitorManager, set_steamvr_autolaunch};
+use nexashift::openvr::{OpenVrError, OpenVrSession, ShmMonitorManager};
 use nexashift::platform::{
     MonotonicClock, ReactiveWaiter, StackBuf, WaitOutcome, command_line_has_flag,
-    install_signal_handlers, is_running, query_chaperone_file_stamp, query_process_stats,
-    write_stderr, write_stdout,
+    install_signal_handlers, is_running, is_vrserver_running, query_chaperone_file_stamp,
+    query_process_stats, write_stderr, write_stdout,
 };
 use nexashift::state::{
     DragStateMachine, HandInput, InputFrame, PersistOp, PlayspacePersistenceController, StepAction,
 };
+use nexashift::steamvr::{AutoLaunchError, register_autolaunch, unregister_autolaunch};
+
+const VR_INIT_ERROR_NO_SERVER_FOR_BACKGROUND_APP: i32 = 121;
 
 #[cfg(all(not(test), target_os = "windows"))]
 #[link(name = "vcruntime")]
@@ -469,11 +472,56 @@ fn handle_step_action(
     }
 }
 
+fn print_autolaunch_error(err: AutoLaunchError) {
+    match err {
+        AutoLaunchError::ManifestNotFound => {
+            print_err(format_args!(
+                "error: could not locate manifest/nexashift.vrmanifest\n"
+            ));
+        }
+        AutoLaunchError::ConfigDirNotFound => {
+            print_err(format_args!(
+                "error: could not locate SteamVR config directory via openvrpaths.vrpath\n"
+            ));
+        }
+        AutoLaunchError::ConfigWriteFailed => {
+            print_err(format_args!(
+                "error: failed to update SteamVR manifest/autolaunch config files\n"
+            ));
+        }
+    }
+}
+
+fn auto_install_when_steamvr_off() -> i32 {
+    print_out(format_args!(
+        "nexashift: SteamVR is not currently running.\n"
+    ));
+    match register_autolaunch() {
+        Ok(()) => {
+            print_out(format_args!(
+                "nexashift: auto-launch registered with SteamVR (nexashift.spacedrag); it will start automatically when SteamVR starts.\n"
+            ));
+            0
+        }
+        Err(e) => {
+            print_autolaunch_error(e);
+            1
+        }
+    }
+}
+
 fn run_daemon(simd: SimdMath) -> i32 {
     install_signal_handlers();
 
+    if !is_vrserver_running() {
+        return auto_install_when_steamvr_off();
+    }
+
     let session = match OpenVrSession::init(true) {
         Ok(s) => s,
+        Err(OpenVrError::VrInitFailed(VR_INIT_ERROR_NO_SERVER_FOR_BACKGROUND_APP)) => {
+            return auto_install_when_steamvr_off();
+        }
         Err(e) => {
             print_openvr_error(e);
             return 1;
@@ -581,7 +629,7 @@ fn app_main() -> i32 {
         return 0;
     }
     if command_line_has_flag(b"--install") {
-        return match set_steamvr_autolaunch(true) {
+        return match register_autolaunch() {
             Ok(()) => {
                 print_out(format_args!(
                     "nexashift: registered with SteamVR auto-launch (nexashift.spacedrag)\n"
@@ -589,13 +637,13 @@ fn app_main() -> i32 {
                 0
             }
             Err(e) => {
-                print_openvr_error(e);
+                print_autolaunch_error(e);
                 1
             }
         };
     }
     if command_line_has_flag(b"--uninstall") {
-        return match set_steamvr_autolaunch(false) {
+        return match unregister_autolaunch() {
             Ok(()) => {
                 print_out(format_args!(
                     "nexashift: removed from SteamVR auto-launch\n"
@@ -603,7 +651,7 @@ fn app_main() -> i32 {
                 0
             }
             Err(e) => {
-                print_openvr_error(e);
+                print_autolaunch_error(e);
                 1
             }
         };

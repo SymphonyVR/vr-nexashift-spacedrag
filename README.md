@@ -42,7 +42,9 @@ Keep the [manifest/](manifest/) directory accessible from the working directory 
 
 ### Auto-Start with SteamVR
 
-While SteamVR is running, you can register NexaShift to launch automatically whenever SteamVR starts:
+Running `nexashift.exe` while SteamVR is **not** running automatically registers `manifest/nexashift.vrmanifest` and enables SteamVR auto-launch (updating `appconfig.json` and `vrappconfig/nexashift.spacedrag.vrappconfig` directly, no SteamVR connection required).
+
+You can also manage auto-launch explicitly at any time, whether SteamVR is running or not:
 
 ```powershell
 # Register manifest/nexashift.vrmanifest and enable SteamVR auto-launch
@@ -62,8 +64,8 @@ You can also toggle it anytime inside SteamVR under **Settings → Startup/Shutd
 nexashift [--install | --uninstall | --probe | --poc | --bench | --help]
 ```
 
-- *(no flags)* — Starts the background daemon attached to the running SteamVR session.
-- `--install` / `--uninstall` — Registers or removes NexaShift from SteamVR's startup overlay apps (`manifest/nexashift.vrmanifest`).
+- *(no flags)* — If SteamVR is running, starts the background daemon attached to it; otherwise registers NexaShift for SteamVR auto-launch and exits cleanly.
+- `--install` / `--uninstall` — Registers or removes NexaShift from SteamVR's startup overlay apps (`manifest/nexashift.vrmanifest`) directly via SteamVR config files, without requiring SteamVR to be running.
 - `--probe` — Read-only diagnostic check reporting OpenVR runtime version, validated/discovered shared-memory layout, trust status, and watched slot counts without moving your playspace.
 - `--poc` — Runs a 120-frame live movement test in memory, verifies readback accuracy, and restores your original playspace.
 - `--bench` — Runs a 5-second idle benchmark followed by a 5-second simulated drag benchmark, reporting wakeup rate, CPU cycles/time, memory usage, and latency.
