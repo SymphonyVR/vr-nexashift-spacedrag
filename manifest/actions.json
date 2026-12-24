@@ -1,14 +1,30 @@
 {
   "actions": [
     {
-      "name": "/actions/main/in/space_drag",
+      "name": "/actions/main/in/space_drag_left",
+      "type": "boolean"
+    },
+    {
+      "name": "/actions/main/in/space_drag_right",
+      "type": "boolean"
+    },
+    {
+      "name": "/actions/main/in/reset_y",
+      "type": "boolean"
+    },
+    {
+      "name": "/actions/main/in/reset_xz",
+      "type": "boolean"
+    },
+    {
+      "name": "/actions/main/in/reset_all",
       "type": "boolean"
     }
   ],
   "action_sets": [
     {
       "name": "/actions/main",
-      "usage": "leftright"
+      "usage": "single"
     }
   ],
   "default_bindings": [
@@ -33,7 +49,11 @@
     {
       "language_tag": "en_US",
       "/actions/main": "Main",
-      "/actions/main/in/space_drag": "Space Drag"
+      "/actions/main/in/space_drag_left": "Space Drag (Left)",
+      "/actions/main/in/space_drag_right": "Space Drag (Right)",
+      "/actions/main/in/reset_y": "Reset Height (Y)",
+      "/actions/main/in/reset_xz": "Reset Sides (X/Z)",
+      "/actions/main/in/reset_all": "Reset Position (All)"
     }
   ]
 }

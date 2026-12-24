@@ -6,10 +6,10 @@ use core::mem::{MaybeUninit, size_of};
 use crate::math::{HmdMatrix34_t, SimdMath, Vec3};
 use crate::platform::{
     DynamicLibrary, MappedReadOnlyShm, ProcessWaitHandle, StackBuf, find_connected_vrserver_shm,
-    open_property_container_shm, resolve_action_manifest_path, resolve_vrmanifest_path,
-    write_stderr,
+    open_property_container_shm, query_chaperone_file_stamp, resolve_action_manifest_path,
+    resolve_vrmanifest_path, write_stderr,
 };
-use crate::state::{Hand, HandInput, INVALID_DEVICE_INDEX, InputFrame};
+use crate::state::{Hand, HandInput, INVALID_DEVICE_INDEX, InputAction, InputFrame};
 
 pub const K_UN_TRACKED_DEVICE_INDEX_HMD: u32 = 0;
 pub const K_UN_MAX_TRACKED_DEVICE_COUNT: usize = 64;
@@ -330,21 +330,37 @@ pub enum OpenVrError {
     AppInstallFailed(&'static str, i32),
 }
 
+const ACTION_NAMES_NUL: [&[u8]; 5] = [
+    b"/actions/main/in/space_drag_left\0",
+    b"/actions/main/in/space_drag_right\0",
+    b"/actions/main/in/reset_y\0",
+    b"/actions/main/in/reset_xz\0",
+    b"/actions/main/in/reset_all\0",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersistState {
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
 pub struct OpenVrSession {
     _lib: DynamicLibrary,
     fn_shutdown: FnVrShutdownInternal,
+    fn_get_interface: FnVrGetGenericInterface,
     vr_system: *const VR_IVRSystem_FnTable,
     chaperone_setup: *const VR_IVRChaperoneSetup_FnTable,
     vr_input: *const VR_IVRInput_FnTable,
     vr_overlay: *const VR_IVROverlay_FnTable,
     action_set_main: u64,
-    action_space_drag: u64,
-    source_left: u64,
-    source_right: u64,
+    action_handles: [u64; 5],
     hmd_refresh_hz: f32,
     working_set_synced: Cell<bool>,
     dirty_uncommitted: Cell<bool>,
     bindings_dirty: Cell<bool>,
+    persist_state: Cell<PersistState>,
+    warned_preview_only: Cell<bool>,
 }
 
 impl OpenVrSession {
@@ -399,9 +415,7 @@ impl OpenVrSession {
             as *const VR_IVROverlay_FnTable;
 
         let mut action_set_main = 0u64;
-        let mut action_space_drag = 0u64;
-        let mut source_left = 0u64;
-        let mut source_right = 0u64;
+        let mut action_handles = [0u64; 5];
 
         if register_actions {
             let mut manifest_path = StackBuf::<520>::new();
@@ -429,43 +443,19 @@ impl OpenVrSession {
                 return Err(OpenVrError::InputInitFailed("GetActionSetHandle", err));
             }
 
-            let err = unsafe {
-                ((*vr_input).get_action_handle)(
-                    b"/actions/main/in/space_drag\0".as_ptr(),
-                    &mut action_space_drag,
-                )
-            };
-            if err != VR_INPUT_ERROR_NONE || action_space_drag == 0 {
-                unsafe { fn_shutdown() };
-                return Err(OpenVrError::InputInitFailed("GetActionHandle", err));
-            }
-
-            let err = unsafe {
-                ((*vr_input).get_input_source_handle)(
-                    b"/user/hand/left\0".as_ptr(),
-                    &mut source_left,
-                )
-            };
-            if err != VR_INPUT_ERROR_NONE || source_left == 0 {
-                unsafe { fn_shutdown() };
-                return Err(OpenVrError::InputInitFailed(
-                    "GetInputSourceHandle(left)",
-                    err,
-                ));
-            }
-
-            let err = unsafe {
-                ((*vr_input).get_input_source_handle)(
-                    b"/user/hand/right\0".as_ptr(),
-                    &mut source_right,
-                )
-            };
-            if err != VR_INPUT_ERROR_NONE || source_right == 0 {
-                unsafe { fn_shutdown() };
-                return Err(OpenVrError::InputInitFailed(
-                    "GetInputSourceHandle(right)",
-                    err,
-                ));
+            let mut idx = 0usize;
+            while idx < ACTION_NAMES_NUL.len() {
+                let err = unsafe {
+                    ((*vr_input).get_action_handle)(
+                        ACTION_NAMES_NUL[idx].as_ptr(),
+                        &mut action_handles[idx],
+                    )
+                };
+                if err != VR_INPUT_ERROR_NONE || action_handles[idx] == 0 {
+                    unsafe { fn_shutdown() };
+                    return Err(OpenVrError::InputInitFailed("GetActionHandle", err));
+                }
+                idx += 1;
             }
         }
 
@@ -486,19 +476,74 @@ impl OpenVrSession {
         Ok(Self {
             _lib: lib,
             fn_shutdown,
+            fn_get_interface,
             vr_system,
             chaperone_setup,
             vr_input,
             vr_overlay,
             action_set_main,
-            action_space_drag,
-            source_left,
-            source_right,
+            action_handles,
             hmd_refresh_hz,
             working_set_synced: Cell::new(false),
             dirty_uncommitted: Cell::new(false),
             bindings_dirty: Cell::new(false),
+            persist_state: Cell::new(PersistState::Unknown),
+            warned_preview_only: Cell::new(false),
         })
+    }
+
+    /// Ensures the running `vrserver` has only the current `nexashift.vrmanifest` registered and
+    /// auto-launch enabled. No-op when `appconfig.json` already points solely to this path and
+    /// SteamVR reports auto-launch is enabled.
+    pub fn ensure_autolaunch_live(&self) -> Result<(), OpenVrError> {
+        let mut vrmanifest_path = StackBuf::<520>::new();
+        if !resolve_vrmanifest_path(&mut vrmanifest_path) {
+            return Err(OpenVrError::ManifestNotFound);
+        }
+
+        let mut iface_err = VR_INIT_ERROR_NONE;
+        let apps_ptr = unsafe {
+            (self.fn_get_interface)(b"FnTable:IVRApplications_007\0".as_ptr(), &mut iface_err)
+        };
+        if apps_ptr == 0 || iface_err != VR_INIT_ERROR_NONE {
+            return Err(OpenVrError::InterfaceFailed(
+                "IVRApplications_007",
+                iface_err,
+            ));
+        }
+        let vr_apps = apps_ptr as *const VR_IVRApplications_FnTable;
+        let app_key = b"nexashift.spacedrag\0".as_ptr();
+
+        let only_current =
+            crate::steamvr::is_only_current_manifest_registered(vrmanifest_path.as_bytes());
+        let auto_on = unsafe { ((*vr_apps).get_application_auto_launch)(app_key) };
+        if only_current && auto_on {
+            return Ok(());
+        }
+
+        crate::steamvr::for_each_stale_manifest_path(vrmanifest_path.as_bytes(), |stale| {
+            unsafe {
+                let _ = ((*vr_apps).remove_application_manifest)(stale.as_ptr());
+            }
+        });
+
+        let add_err = unsafe {
+            ((*vr_apps).add_application_manifest)(vrmanifest_path.as_bytes().as_ptr(), false)
+        };
+        if add_err != 0 {
+            return Err(OpenVrError::AppInstallFailed(
+                "AddApplicationManifest",
+                add_err,
+            ));
+        }
+        let auto_err = unsafe { ((*vr_apps).set_application_auto_launch)(app_key, true) };
+        if auto_err != 0 {
+            return Err(OpenVrError::AppInstallFailed(
+                "SetApplicationAutoLaunch",
+                auto_err,
+            ));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -552,9 +597,14 @@ impl OpenVrSession {
         unsafe { ((*self.vr_system).get_tracked_device_index_for_controller_role)(role) }
     }
 
+    #[inline]
+    pub fn commit_persist_supported(&self) -> bool {
+        self.persist_state.get() != PersistState::Unsupported
+    }
+
     fn query_openvr_digital_actions(
         &self,
-    ) -> (i32, i32, i32, InputDigitalActionData_t, InputDigitalActionData_t) {
+    ) -> (i32, [(i32, InputDigitalActionData_t); 5]) {
         // Keep priority at 0 so SteamVR never inserts our bindings into globalPriorityMap and
         // never blocks foreground games (e.g. VRChat B/Y/Joystick) from receiving input.
         let mut active_set = VRActiveActionSet_t {
@@ -572,32 +622,24 @@ impl OpenVrSession {
             )
         };
 
-        let mut left_data = InputDigitalActionData_t::default();
-        let mut right_data = InputDigitalActionData_t::default();
+        let mut results = [(-1i32, InputDigitalActionData_t::default()); 5];
         let data_size = size_of::<InputDigitalActionData_t>() as u32;
-        let (left_err, right_err) = if err == VR_INPUT_ERROR_NONE {
-            let l = unsafe {
-                ((*self.vr_input).get_digital_action_data)(
-                    self.action_space_drag,
-                    &mut left_data,
-                    data_size,
-                    self.source_left,
-                )
-            };
-            let r = unsafe {
-                ((*self.vr_input).get_digital_action_data)(
-                    self.action_space_drag,
-                    &mut right_data,
-                    data_size,
-                    self.source_right,
-                )
-            };
-            (l, r)
-        } else {
-            (-1, -1)
-        };
+        if err == VR_INPUT_ERROR_NONE {
+            let mut idx = 0usize;
+            while idx < results.len() {
+                let handle = self.action_handles[idx];
+                if handle != 0 {
+                    let mut data = InputDigitalActionData_t::default();
+                    let a_err = unsafe {
+                        ((*self.vr_input).get_digital_action_data)(handle, &mut data, data_size, 0)
+                    };
+                    results[idx] = (a_err, data);
+                }
+                idx += 1;
+            }
+        }
 
-        (err, left_err, right_err, left_data, right_data)
+        (err, results)
     }
 
     pub fn poll_should_quit(&self) -> bool {
@@ -618,8 +660,13 @@ impl OpenVrSession {
                     }
                     VR_EVENT_CHAPERONE_DATA_HAS_CHANGED
                     | VR_EVENT_CHAPERONE_UNIVERSE_HAS_CHANGED
-                    | VR_EVENT_CHAPERONE_ROOM_SETUP_COMMITTED
-                    | VR_EVENT_STANDING_ZERO_POSE_RESET => {
+                    | VR_EVENT_CHAPERONE_ROOM_SETUP_COMMITTED => {
+                        if self.persist_state.get() != PersistState::Unsupported {
+                            self.working_set_synced.set(false);
+                            self.dirty_uncommitted.set(false);
+                        }
+                    }
+                    VR_EVENT_STANDING_ZERO_POSE_RESET => {
                         self.working_set_synced.set(false);
                         self.dirty_uncommitted.set(false);
                     }
@@ -649,98 +696,112 @@ impl OpenVrSession {
         now_ns: u64,
     ) -> InputFrame {
         let mut used_shm_fast_path = false;
-        let mut left_pressed = false;
-        let mut left_shm_dev = None;
-        let mut right_pressed = false;
-        let mut right_shm_dev = None;
-        let mut left_ov_changed = false;
-        let mut right_ov_changed = false;
-        let mut left_origin = 0u64;
-        let mut right_origin = 0u64;
+        let mut pressed = [false; 5];
+        let mut shm_devs = [None::<u32>; 5];
+        let mut ov_changed = [false; 5];
+        let mut ov_origins = [0u64; 5];
 
         if let Some(m) = monitor.as_deref_mut()
             && m.has_validated_bindings()
         {
-            let l_eval = m.eval_hand_status(Hand::Left, now_ns);
-            let r_eval = m.eval_hand_status(Hand::Right, now_ns);
-            if l_eval != ShmEval::Invalid && r_eval != ShmEval::Invalid {
+            let mut all_valid = true;
+            let mut i = 0usize;
+            while i < InputAction::ALL.len() {
+                match m.eval_action_status(InputAction::ALL[i], now_ns) {
+                    ShmEval::Pressed(dev) => {
+                        pressed[i] = true;
+                        shm_devs[i] = Some(dev);
+                    }
+                    ShmEval::Unpressed | ShmEval::Unbound => {}
+                    ShmEval::Invalid => {
+                        all_valid = false;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if all_valid {
                 used_shm_fast_path = true;
-                match l_eval {
-                    ShmEval::Pressed(dev) => {
-                        left_pressed = true;
-                        left_shm_dev = Some(dev);
-                    }
-                    ShmEval::Unpressed | ShmEval::Unbound => {}
-                    ShmEval::Invalid => {}
-                }
-                match r_eval {
-                    ShmEval::Pressed(dev) => {
-                        right_pressed = true;
-                        right_shm_dev = Some(dev);
-                    }
-                    ShmEval::Unpressed | ShmEval::Unbound => {}
-                    ShmEval::Invalid => {}
-                }
+            } else {
+                pressed = [false; 5];
+                shm_devs = [None; 5];
             }
         }
 
         if !used_shm_fast_path {
-            let (err, left_err, right_err, left_data, right_data) =
-                self.query_openvr_digital_actions();
-            let left_ov =
-                err == VR_INPUT_ERROR_NONE && left_err == VR_INPUT_ERROR_NONE && left_data.b_active;
-            let right_ov = err == VR_INPUT_ERROR_NONE
-                && right_err == VR_INPUT_ERROR_NONE
-                && right_data.b_active;
-            left_ov_changed = left_ov && left_data.b_changed;
-            right_ov_changed = right_ov && right_data.b_changed;
-            left_origin = left_data.active_origin;
-            right_origin = right_data.active_origin;
+            let (err, ov_results) = self.query_openvr_digital_actions();
+            let mut i = 0usize;
+            while i < InputAction::ALL.len() {
+                let action = InputAction::ALL[i];
+                let (a_err, a_data) = ov_results[i];
+                let ov_active = err == VR_INPUT_ERROR_NONE
+                    && a_err == VR_INPUT_ERROR_NONE
+                    && a_data.b_active;
+                ov_changed[i] = ov_active && a_data.b_changed;
+                ov_origins[i] = a_data.active_origin;
 
-            let eval_side = |hand: Hand,
-                             ov_active: bool,
-                             ov_data: &InputDigitalActionData_t,
-                             mon: &mut Option<&mut BareMetalInputMonitor>|
-             -> (bool, Option<u32>) {
                 if ov_active {
-                    if let Some(m) = mon.as_deref_mut() {
-                        m.sync_hand_detectors(hand, now_ns);
+                    if let Some(m) = monitor.as_deref_mut() {
+                        m.sync_action_detectors(action, now_ns);
                     }
-                    (ov_data.b_state, None)
-                } else if let Some(m) = mon.as_deref_mut() {
+                    pressed[i] = a_data.b_state;
+                    shm_devs[i] = None;
+                } else if let Some(m) = monitor.as_deref_mut() {
                     // Dashboard / focus suppression fallback: read bound hardware components from SHM.
-                    match m.eval_hand_status(hand, now_ns) {
-                        ShmEval::Pressed(dev) => (true, Some(dev)),
-                        ShmEval::Unpressed | ShmEval::Unbound | ShmEval::Invalid => (false, None),
+                    match m.eval_action_status(action, now_ns) {
+                        ShmEval::Pressed(dev) => {
+                            pressed[i] = true;
+                            shm_devs[i] = Some(dev);
+                        }
+                        ShmEval::Unpressed | ShmEval::Unbound | ShmEval::Invalid => {
+                            pressed[i] = false;
+                            shm_devs[i] = None;
+                        }
                     }
-                } else {
-                    (false, None)
                 }
-            };
-
-            (left_pressed, left_shm_dev) =
-                eval_side(Hand::Left, left_ov, &left_data, &mut monitor);
-            (right_pressed, right_shm_dev) =
-                eval_side(Hand::Right, right_ov, &right_data, &mut monitor);
+                i += 1;
+            }
         }
 
-        // Idle fast path: skip all device pose queries when neither trigger is held or changed.
+        let left_pressed = pressed[InputAction::DragLeft.index()];
+        let right_pressed = pressed[InputAction::DragRight.index()];
+        let reset_y = pressed[InputAction::ResetY.index()];
+        let reset_xz = pressed[InputAction::ResetXz.index()];
+        let reset_all = pressed[InputAction::ResetAll.index()];
+
+        // Idle fast path: skip all device pose queries when neither drag trigger is held or changed.
         if !left_pressed
             && !right_pressed
-            && !left_ov_changed
-            && !right_ov_changed
+            && !ov_changed[InputAction::DragLeft.index()]
+            && !ov_changed[InputAction::DragRight.index()]
             && active_device_hint.is_none()
         {
-            return InputFrame::IDLE;
+            return InputFrame {
+                left: HandInput::UNPRESSED,
+                right: HandInput::UNPRESSED,
+                reset_y,
+                reset_xz,
+                reset_all,
+            };
         }
 
         let left_dev_idx = if left_pressed {
-            self.pick_device_index(Hand::Left, left_origin, left_shm_dev, active_device_hint)
+            self.pick_device_index(
+                Hand::Left,
+                ov_origins[InputAction::DragLeft.index()],
+                shm_devs[InputAction::DragLeft.index()],
+                active_device_hint,
+            )
         } else {
             INVALID_DEVICE_INDEX
         };
         let right_dev_idx = if right_pressed {
-            self.pick_device_index(Hand::Right, right_origin, right_shm_dev, active_device_hint)
+            self.pick_device_index(
+                Hand::Right,
+                ov_origins[InputAction::DragRight.index()],
+                shm_devs[InputAction::DragRight.index()],
+                active_device_hint,
+            )
         } else {
             INVALID_DEVICE_INDEX
         };
@@ -770,6 +831,9 @@ impl OpenVrSession {
                     pose_valid: false,
                     position_raw: Vec3::ZERO,
                 },
+                reset_y,
+                reset_xz,
+                reset_all,
             };
         };
 
@@ -790,7 +854,13 @@ impl OpenVrSession {
         let left = self.build_hand_input(left_pressed, left_dev_idx, poses_ptr, pose_count);
         let right = self.build_hand_input(right_pressed, right_dev_idx, poses_ptr, pose_count);
 
-        InputFrame { left, right }
+        InputFrame {
+            left,
+            right,
+            reset_y,
+            reset_xz,
+            reset_all,
+        }
     }
 
     #[inline]
@@ -928,19 +998,92 @@ impl OpenVrSession {
 
     /// Commits `mat` into SteamVR's live chaperone config and clears `showing_working_pid` so
     /// closing or killing the daemon never makes `vrserver` reload the pre-drag pose.
+    ///
+    /// On runtimes where `vrserver` fails to persist (e.g. `driver_oculus.vrchap` returning
+    /// success without writing), a one-shot verification readback latches
+    /// `PersistState::Unsupported` and keeps `ShowWorkingSetPreview` active for the session
+    /// with zero further `CommitWorkingCopy` churn.
     pub fn commit_working_standing_pose(&self, mat: &HmdMatrix34_t) -> bool {
-        let committed = unsafe {
-            ((*self.chaperone_setup).set_working_standing_zero_pose_to_raw_tracking_pose)(mat);
-            ((*self.chaperone_setup).commit_working_copy)(E_CHAPERONE_CONFIG_FILE_LIVE)
-        };
-        if committed {
-            unsafe {
-                ((*self.chaperone_setup).hide_working_set_preview)();
+        match self.persist_state.get() {
+            PersistState::Unsupported => {
+                self.apply_working_standing_pose(mat);
+                false
             }
-            self.dirty_uncommitted.set(false);
-            self.working_set_synced.set(false);
+            PersistState::Supported => {
+                let committed = unsafe {
+                    ((*self.chaperone_setup).set_working_standing_zero_pose_to_raw_tracking_pose)(mat);
+                    ((*self.chaperone_setup).commit_working_copy)(E_CHAPERONE_CONFIG_FILE_LIVE)
+                };
+                if committed {
+                    unsafe {
+                        ((*self.chaperone_setup).hide_working_set_preview)();
+                    }
+                    self.dirty_uncommitted.set(false);
+                    self.working_set_synced.set(false);
+                }
+                committed
+            }
+            PersistState::Unknown => {
+                // `vrserver` can return success and update its in-memory working copy even when
+                // persisting fails (e.g. `driver_oculus.vrchap` under Virtual Desktop). Check the
+                // live `chaperone_info.vrchap` stamp so we never falsely latch `Supported`.
+                let Some(chap_before) = query_chaperone_file_stamp() else {
+                    self.persist_state.set(PersistState::Unsupported);
+                    self.apply_working_standing_pose(mat);
+                    if !self.warned_preview_only.get() {
+                        self.warned_preview_only.set(true);
+                        write_stderr(
+                            b"nexashift[warn]: chaperone_info.vrchap not present; keeping live preview active for this session\n",
+                        );
+                    }
+                    return false;
+                };
+
+                let committed = unsafe {
+                    ((*self.chaperone_setup).set_working_standing_zero_pose_to_raw_tracking_pose)(mat);
+                    ((*self.chaperone_setup).commit_working_copy)(E_CHAPERONE_CONFIG_FILE_LIVE)
+                };
+                let persisted_ok = if committed {
+                    let chap_after = query_chaperone_file_stamp();
+                    let mut readback = HmdMatrix34_t::IDENTITY;
+                    let ok = unsafe {
+                        ((*self.chaperone_setup).revert_working_copy)();
+                        ((*self.chaperone_setup).get_working_standing_zero_pose_to_raw_tracking_pose)(
+                            &mut readback,
+                        )
+                    };
+                    chap_after.is_some()
+                        && chap_after != Some(chap_before)
+                        && ok
+                        && readback.is_finite()
+                        && (readback.m[0][3] - mat.m[0][3]).abs() <= 1e-4
+                        && (readback.m[1][3] - mat.m[1][3]).abs() <= 1e-4
+                        && (readback.m[2][3] - mat.m[2][3]).abs() <= 1e-4
+                } else {
+                    false
+                };
+
+                if persisted_ok {
+                    self.persist_state.set(PersistState::Supported);
+                    unsafe {
+                        ((*self.chaperone_setup).hide_working_set_preview)();
+                    }
+                    self.dirty_uncommitted.set(false);
+                    self.working_set_synced.set(false);
+                    true
+                } else {
+                    self.persist_state.set(PersistState::Unsupported);
+                    self.apply_working_standing_pose(mat);
+                    if !self.warned_preview_only.get() {
+                        self.warned_preview_only.set(true);
+                        write_stderr(
+                            b"nexashift[warn]: SteamVR failed to persist chaperone pose; keeping live preview active for this session\n",
+                        );
+                    }
+                    false
+                }
+            }
         }
-        committed
     }
 
     pub fn restore_working_preview(&self) {
@@ -967,7 +1110,7 @@ const SHM_PROP_COUNT_MAX: u32 = 4096;
 const MAX_WATCHED_CONTAINERS: usize = 8;
 const MAX_SLOTS_PER_CONTAINER: usize = 32;
 const MAX_TOTAL_SLOTS: usize = 128;
-const MAX_BOUND_SLOTS: usize = 16;
+const MAX_BOUND_SLOTS: usize = 32;
 const PROP_TYPE_INPUT_COMPONENT: u32 = 0x21;
 const POST_EDGE_GRACE_NS: u64 = 750_000_000;
 const DOUBLE_CLICK_WINDOW_NS: u64 = 500_000_000;
@@ -1306,7 +1449,7 @@ impl DoubleClickDetector {
 
 #[derive(Clone, Copy)]
 struct BoundShmSlot {
-    hand: Hand,
+    action: InputAction,
     dev_idx: u32,
     container_idx: usize,
     storage_off: usize,
@@ -1317,7 +1460,7 @@ struct BoundShmSlot {
 
 #[derive(Clone, Copy)]
 struct BindingTarget {
-    hand: Hand,
+    action: InputAction,
     kind: TriggerKind,
     primary_handle: u64,
     fallback_handle: u64,
@@ -1400,23 +1543,6 @@ fn collect_binding_targets(
     for slot in out.iter_mut() {
         *slot = None;
     }
-    if session.action_space_drag == 0 {
-        return (0, false);
-    }
-    let mut infos = [InputBindingInfo_t::default(); MAX_BOUND_SLOTS];
-    let mut raw_count = 0u32;
-    let err = unsafe {
-        ((*session.vr_input).get_action_binding_info)(
-            session.action_space_drag,
-            infos.as_mut_ptr(),
-            size_of::<InputBindingInfo_t>() as u32,
-            infos.len() as u32,
-            &mut raw_count,
-        )
-    };
-    if err != VR_INPUT_ERROR_NONE || raw_count == 0 {
-        return (0, false);
-    }
 
     let left_dev = session.controller_device_index(Hand::Left);
     let right_dev = session.controller_device_index(Hand::Right);
@@ -1432,78 +1558,109 @@ fn collect_binding_targets(
         }
     };
 
-    let n = (raw_count as usize).min(infos.len());
     let mut count = 0usize;
-    let mut any_incomplete = (raw_count as usize) > infos.len();
-    let mut i = 0usize;
-    while i < n && count < MAX_BOUND_SLOTS {
-        let dev = cstr_slice(&infos[i].rch_device_path_name);
-        let inp = cstr_slice(&infos[i].rch_input_path_name);
-        let slot = cstr_slice(&infos[i].rch_slot_name);
-        let mut primary = StackBuf::<256>::new();
-        let mut fallback = StackBuf::<256>::new();
-        if let Some((hand, kind, has_fallback)) =
-            resolve_binding_component_path(dev, inp, slot, &mut primary, &mut fallback)
-        {
-            let mut ph = 0u64;
-            let primary_handle = if unsafe {
-                ((*session.vr_input).get_input_source_handle)(
-                    primary.as_bytes().as_ptr(),
-                    &mut ph,
-                )
-            } == VR_INPUT_ERROR_NONE
-            {
-                ph
-            } else {
-                0
-            };
+    let mut any_incomplete = false;
+    let mut a_idx = 0usize;
+    while a_idx < InputAction::ALL.len() {
+        let action = InputAction::ALL[a_idx];
+        let handle = session.action_handles[a_idx];
+        a_idx += 1;
+        if handle == 0 {
+            continue;
+        }
+        let mut infos = [InputBindingInfo_t::default(); MAX_BOUND_SLOTS];
+        let mut raw_count = 0u32;
+        let err = unsafe {
+            ((*session.vr_input).get_action_binding_info)(
+                handle,
+                infos.as_mut_ptr(),
+                size_of::<InputBindingInfo_t>() as u32,
+                infos.len() as u32,
+                &mut raw_count,
+            )
+        };
+        if err != VR_INPUT_ERROR_NONE || raw_count == 0 {
+            continue;
+        }
 
-            let fallback_handle = if has_fallback {
-                let mut fh = 0u64;
-                if unsafe {
+        let n = (raw_count as usize).min(infos.len());
+        if (raw_count as usize) > infos.len() {
+            any_incomplete = true;
+        }
+        let mut i = 0usize;
+        while i < n {
+            if count >= MAX_BOUND_SLOTS {
+                any_incomplete = true;
+                break;
+            }
+            let dev = cstr_slice(&infos[i].rch_device_path_name);
+            let inp = cstr_slice(&infos[i].rch_input_path_name);
+            let slot = cstr_slice(&infos[i].rch_slot_name);
+            let mut primary = StackBuf::<256>::new();
+            let mut fallback = StackBuf::<256>::new();
+            if let Some((hand, kind, has_fallback)) =
+                resolve_binding_component_path(dev, inp, slot, &mut primary, &mut fallback)
+            {
+                let mut ph = 0u64;
+                let primary_handle = if unsafe {
                     ((*session.vr_input).get_input_source_handle)(
-                        fallback.as_bytes().as_ptr(),
-                        &mut fh,
+                        primary.as_bytes().as_ptr(),
+                        &mut ph,
                     )
                 } == VR_INPUT_ERROR_NONE
                 {
-                    fh
+                    ph
                 } else {
                     0
-                }
-            } else {
-                0
-            };
+                };
 
-            let ctype_hint = if ends_with(primary.as_bytes(), b"/value\0") {
-                Some(2)
-            } else if ends_with(primary.as_bytes(), b"/click\0")
-                || ends_with(primary.as_bytes(), b"/touch\0")
-            {
-                if fallback_handle == 0 {
-                    Some(1)
+                let fallback_handle = if has_fallback {
+                    let mut fh = 0u64;
+                    if unsafe {
+                        ((*session.vr_input).get_input_source_handle)(
+                            fallback.as_bytes().as_ptr(),
+                            &mut fh,
+                        )
+                    } == VR_INPUT_ERROR_NONE
+                    {
+                        fh
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+
+                let ctype_hint = if ends_with(primary.as_bytes(), b"/value\0") {
+                    Some(2)
+                } else if ends_with(primary.as_bytes(), b"/click\0")
+                    || ends_with(primary.as_bytes(), b"/touch\0")
+                {
+                    if fallback_handle == 0 {
+                        Some(1)
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
-            if primary_handle != 0 || fallback_handle != 0 {
-                out[count] = Some(BindingTarget {
-                    hand,
-                    kind,
-                    primary_handle,
-                    fallback_handle,
-                    expected_dev_idx: dev_for_hand(hand),
-                    ctype_hint,
-                });
-                count += 1;
-            } else if dev_for_hand(hand).is_some() {
-                any_incomplete = true;
+                if primary_handle != 0 || fallback_handle != 0 {
+                    out[count] = Some(BindingTarget {
+                        action,
+                        kind,
+                        primary_handle,
+                        fallback_handle,
+                        expected_dev_idx: dev_for_hand(hand),
+                        ctype_hint,
+                    });
+                    count += 1;
+                } else if dev_for_hand(hand).is_some() {
+                    any_incomplete = true;
+                }
             }
+            i += 1;
         }
-        i += 1;
     }
     (count, any_incomplete)
 }
@@ -2653,7 +2810,7 @@ impl BareMetalInputMonitor {
                         }
                         if let Some((container_idx, storage_off)) = matched_loc {
                             self.bound_slots[self.bound_count] = Some(BoundShmSlot {
-                                hand: t.hand,
+                                action: t.action,
                                 dev_idx,
                                 container_idx,
                                 storage_off,
@@ -2852,11 +3009,11 @@ impl BareMetalInputMonitor {
     }
 
     #[inline]
-    fn has_bound_hand(&self, hand: Hand) -> bool {
+    fn has_bound_action(&self, action: InputAction) -> bool {
         let mut b = 0usize;
         while b < self.bound_count {
             if let Some(bs) = self.bound_slots[b]
-                && bs.hand == hand
+                && bs.action == action
             {
                 return true;
             }
@@ -2868,51 +3025,50 @@ impl BareMetalInputMonitor {
     fn cross_check_with_openvr(&mut self, session: &OpenVrSession, now_ns: u64) -> CrossCheckOutcome {
         let mut attempt = 0usize;
         while attempt < 2 {
-            let (err, left_err, right_err, left_data, right_data) =
-                session.query_openvr_digital_actions();
+            let (err, ov_results) = session.query_openvr_digital_actions();
             if err != VR_INPUT_ERROR_NONE {
                 return CrossCheckOutcome::Skipped;
             }
 
-            let l_active = left_err == VR_INPUT_ERROR_NONE && left_data.b_active;
-            let r_active = right_err == VR_INPUT_ERROR_NONE && right_data.b_active;
-            if !l_active && !r_active {
-                return CrossCheckOutcome::Skipped;
-            }
-
+            let mut any_active = false;
             let mut mismatch = false;
             let mut compared_any = false;
-            let checks = [(Hand::Left, l_active, left_data), (Hand::Right, r_active, right_data)];
             let mut k = 0usize;
-            while k < checks.len() {
-                let (hand, active, data) = checks[k];
-                if active && self.has_bound_hand(hand) {
-                    if !data.b_changed {
-                        let ev = self.eval_hand_direct_state(hand);
-                        match ev {
-                            ShmEval::Invalid => return CrossCheckOutcome::Mismatch,
-                            ShmEval::Unbound => {}
-                            ShmEval::Pressed(_) => {
-                                compared_any = true;
-                                if !data.b_state {
-                                    mismatch = true;
+            while k < InputAction::ALL.len() {
+                let action = InputAction::ALL[k];
+                let (a_err, data) = ov_results[k];
+                let active = a_err == VR_INPUT_ERROR_NONE && data.b_active;
+                if active {
+                    any_active = true;
+                    if self.has_bound_action(action) {
+                        if !data.b_changed {
+                            let ev = self.eval_action_direct_state(action);
+                            match ev {
+                                ShmEval::Invalid => return CrossCheckOutcome::Mismatch,
+                                ShmEval::Unbound => {}
+                                ShmEval::Pressed(_) => {
+                                    compared_any = true;
+                                    if !data.b_state {
+                                        mismatch = true;
+                                    }
                                 }
-                            }
-                            ShmEval::Unpressed => {
-                                compared_any = true;
-                                // Note: if user is holding a double-click binding (`b_state == true`),
-                                // wait/skip comparing `Direct` only vs `Double` unless `!data.b_state`
-                                // where SHM raw must also be false for Direct slots.
-                                let has_double = self.hand_has_double_binding(hand);
-                                if data.b_state && !has_double {
-                                    mismatch = true;
+                                ShmEval::Unpressed => {
+                                    compared_any = true;
+                                    let has_double = self.action_has_double_binding(action);
+                                    if data.b_state && !has_double {
+                                        mismatch = true;
+                                    }
                                 }
                             }
                         }
+                        self.sync_action_detectors(action, now_ns);
                     }
-                    self.sync_hand_detectors(hand, now_ns);
                 }
                 k += 1;
+            }
+
+            if !any_active {
+                return CrossCheckOutcome::Skipped;
             }
 
             if !mismatch {
@@ -2928,11 +3084,11 @@ impl BareMetalInputMonitor {
     }
 
     #[inline]
-    fn hand_has_double_binding(&self, hand: Hand) -> bool {
+    fn action_has_double_binding(&self, action: InputAction) -> bool {
         let mut b = 0usize;
         while b < self.bound_count {
             if let Some(bs) = self.bound_slots[b]
-                && bs.hand == hand
+                && bs.action == action
                 && bs.kind == TriggerKind::Double
             {
                 return true;
@@ -2943,7 +3099,7 @@ impl BareMetalInputMonitor {
     }
 
     /// Evaluates raw direct-press state without mutating `DoubleClickDetector` timing state.
-    fn eval_hand_direct_state(&self, hand: Hand) -> ShmEval {
+    fn eval_action_direct_state(&self, action: InputAction) -> ShmEval {
         if !self.shm_valid || self.bound_count == 0 {
             return ShmEval::Invalid;
         }
@@ -2953,7 +3109,7 @@ impl BareMetalInputMonitor {
         let mut b = 0usize;
         while b < self.bound_count {
             if let Some(bs) = self.bound_slots[b]
-                && bs.hand == hand
+                && bs.action == action
             {
                 any_bound = true;
                 let Some(ref c) = self.containers[bs.container_idx] else {
@@ -2980,11 +3136,11 @@ impl BareMetalInputMonitor {
         }
     }
 
-    pub fn sync_hand_detectors(&mut self, hand: Hand, _now_ns: u64) {
+    pub fn sync_action_detectors(&mut self, action: InputAction, _now_ns: u64) {
         let mut b = 0usize;
         while b < self.bound_count {
             if let Some(mut bs) = self.bound_slots[b]
-                && bs.hand == hand
+                && bs.action == action
                 && let Some(ref c) = self.containers[bs.container_idx]
                 && let Some(raw) =
                     read_raw_bool_view(&c.storage_shm, bs.storage_off, bs.ctype, &self.layout)
@@ -2996,19 +3152,19 @@ impl BareMetalInputMonitor {
         }
     }
 
-    pub fn eval_hand_status(&mut self, hand: Hand, now_ns: u64) -> ShmEval {
+    pub fn eval_action_status(&mut self, action: InputAction, now_ns: u64) -> ShmEval {
         if !self.shm_valid || self.bound_count == 0 {
             return ShmEval::Invalid;
         }
-        let mut any_bound_for_hand = false;
+        let mut any_bound = false;
         let mut any_pressed = false;
         let mut dev_idx = u32::MAX;
         let mut b = 0usize;
         while b < self.bound_count {
             if let Some(mut bs) = self.bound_slots[b]
-                && bs.hand == hand
+                && bs.action == action
             {
-                any_bound_for_hand = true;
+                any_bound = true;
                 let Some(ref c) = self.containers[bs.container_idx] else {
                     self.shm_valid = false;
                     return ShmEval::Invalid;
@@ -3037,20 +3193,12 @@ impl BareMetalInputMonitor {
             }
             b += 1;
         }
-        if !any_bound_for_hand {
+        if !any_bound {
             ShmEval::Unbound
         } else if any_pressed && dev_idx != u32::MAX {
             ShmEval::Pressed(dev_idx)
         } else {
             ShmEval::Unpressed
-        }
-    }
-
-    pub fn eval_hand_from_shm(&mut self, hand: Hand, now_ns: u64) -> Option<(bool, u32)> {
-        match self.eval_hand_status(hand, now_ns) {
-            ShmEval::Pressed(dev) => Some((true, dev)),
-            ShmEval::Unpressed => Some((false, 0)),
-            ShmEval::Unbound | ShmEval::Invalid => None,
         }
     }
 
@@ -3434,6 +3582,11 @@ pub fn set_steamvr_autolaunch(enable: bool) -> Result<(), OpenVrError> {
     let app_key = b"nexashift.spacedrag\0".as_ptr();
 
     let res = if enable {
+        crate::steamvr::for_each_stale_manifest_path(vrmanifest_path.as_bytes(), |stale| {
+            unsafe {
+                let _ = ((*vr_apps).remove_application_manifest)(stale.as_ptr());
+            }
+        });
         let add_err = unsafe {
             ((*vr_apps).add_application_manifest)(vrmanifest_path.as_bytes().as_ptr(), false)
         };
@@ -3732,7 +3885,7 @@ mod tests {
         };
         let mut targets = [None; MAX_BOUND_SLOTS];
         targets[0] = Some(BindingTarget {
-            hand: Hand::Left,
+            action: InputAction::DragLeft,
             kind: TriggerKind::Direct,
             primary_handle: TEST_HANDLE_L,
             fallback_handle: 0,
@@ -3740,7 +3893,7 @@ mod tests {
             ctype_hint: Some(1),
         });
         targets[1] = Some(BindingTarget {
-            hand: Hand::Right,
+            action: InputAction::DragRight,
             kind: TriggerKind::Direct,
             primary_handle: TEST_HANDLE_R,
             fallback_handle: 0,
@@ -3827,7 +3980,7 @@ mod tests {
         };
         let mut targets = [None; MAX_BOUND_SLOTS];
         targets[0] = Some(BindingTarget {
-            hand: Hand::Left,
+            action: InputAction::DragLeft,
             kind: TriggerKind::Direct,
             primary_handle: TEST_HANDLE_L,
             fallback_handle: 0,
@@ -3835,7 +3988,7 @@ mod tests {
             ctype_hint: Some(1),
         });
         targets[1] = Some(BindingTarget {
-            hand: Hand::Right,
+            action: InputAction::DragRight,
             kind: TriggerKind::Direct,
             primary_handle: TEST_HANDLE_R,
             fallback_handle: 0,
@@ -3931,7 +4084,7 @@ mod tests {
         };
         let mut targets = [None; MAX_BOUND_SLOTS];
         targets[0] = Some(BindingTarget {
-            hand: Hand::Left,
+            action: InputAction::DragLeft,
             kind: TriggerKind::Direct,
             primary_handle: TEST_HANDLE_L,
             fallback_handle: 0,
@@ -3975,7 +4128,7 @@ mod tests {
         // 3. Mismatched expected controller role device index.
         let mut wrong_dev_targets = [None; MAX_BOUND_SLOTS];
         wrong_dev_targets[0] = Some(BindingTarget {
-            hand: Hand::Left,
+            action: InputAction::DragLeft,
             kind: TriggerKind::Direct,
             primary_handle: TEST_HANDLE_L,
             fallback_handle: 0,

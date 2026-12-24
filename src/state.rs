@@ -30,16 +30,53 @@ impl HandInput {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputAction {
+    DragLeft,
+    DragRight,
+    ResetY,
+    ResetXz,
+    ResetAll,
+}
+
+impl InputAction {
+    pub const ALL: [Self; 5] = [
+        Self::DragLeft,
+        Self::DragRight,
+        Self::ResetY,
+        Self::ResetXz,
+        Self::ResetAll,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetKind {
+    Y,
+    Xz,
+    All,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InputFrame {
     pub left: HandInput,
     pub right: HandInput,
+    pub reset_y: bool,
+    pub reset_xz: bool,
+    pub reset_all: bool,
 }
 
 impl InputFrame {
     pub const IDLE: Self = Self {
         left: HandInput::UNPRESSED,
         right: HandInput::UNPRESSED,
+        reset_y: false,
+        reset_xz: false,
+        reset_all: false,
     };
 
     #[inline]
@@ -70,6 +107,7 @@ pub enum StepAction {
     Idle,
     UpdatePlayspace(HmdMatrix34_t),
     CommitPlayspace(HmdMatrix34_t),
+    ResetPlayspace(ResetKind),
     AbortDrag,
 }
 
@@ -78,6 +116,9 @@ pub struct DragStateMachine {
     phase: DragPhase,
     left_latched_ignore: bool,
     right_latched_ignore: bool,
+    reset_y_latched: bool,
+    reset_xz_latched: bool,
+    reset_all_latched: bool,
     suspended_hand: Option<Hand>,
     simd: SimdMath,
 }
@@ -92,6 +133,9 @@ impl DragStateMachine {
             phase: DragPhase::Idle,
             left_latched_ignore: false,
             right_latched_ignore: false,
+            reset_y_latched: false,
+            reset_xz_latched: false,
+            reset_all_latched: false,
             suspended_hand: None,
             simd,
         }
@@ -115,6 +159,14 @@ impl DragStateMachine {
     #[inline]
     pub const fn phase(&self) -> DragPhase {
         self.phase
+    }
+
+    #[inline]
+    fn is_latched_ignore(&self, hand: Hand) -> bool {
+        match hand {
+            Hand::Left => self.left_latched_ignore,
+            Hand::Right => self.right_latched_ignore,
+        }
     }
 
     #[inline]
@@ -147,10 +199,53 @@ impl DragStateMachine {
         if !frame.right.pressed {
             self.right_latched_ignore = false;
         }
+        if !frame.reset_y {
+            self.reset_y_latched = false;
+        }
+        if !frame.reset_xz {
+            self.reset_xz_latched = false;
+        }
+        if !frame.reset_all {
+            self.reset_all_latched = false;
+        }
         if let Some(sh) = self.suspended_hand {
             if !frame.hand(sh).pressed {
                 self.suspended_hand = None;
             }
+        }
+
+        let trigger_reset = if frame.reset_all && !self.reset_all_latched {
+            self.reset_all_latched = true;
+            if frame.reset_xz {
+                self.reset_xz_latched = true;
+            }
+            if frame.reset_y {
+                self.reset_y_latched = true;
+            }
+            Some(ResetKind::All)
+        } else if frame.reset_xz && !self.reset_xz_latched {
+            self.reset_xz_latched = true;
+            if frame.reset_y {
+                self.reset_y_latched = true;
+            }
+            Some(ResetKind::Xz)
+        } else if frame.reset_y && !self.reset_y_latched {
+            self.reset_y_latched = true;
+            Some(ResetKind::Y)
+        } else {
+            None
+        };
+
+        if let Some(kind) = trigger_reset {
+            self.phase = DragPhase::Idle;
+            self.suspended_hand = None;
+            if frame.left.pressed {
+                self.left_latched_ignore = true;
+            }
+            if frame.right.pressed {
+                self.right_latched_ignore = true;
+            }
+            return StepAction::ResetPlayspace(kind);
         }
 
         match self.phase {
@@ -164,7 +259,25 @@ impl DragStateMachine {
                 moved,
             } => {
                 let other = Self::other_hand(hand);
-                if frame.hand(other).pressed {
+                let other_input = frame.hand(other);
+                if other_input.pressed && !self.is_latched_ignore(other) {
+                    if other_input.has_valid_pose() {
+                        // Cancel current hand's drag and seamlessly hand off to `other`
+                        // anchored at `last_m` with zero position jump.
+                        self.set_latched_ignore(hand, true);
+                        self.suspended_hand = None;
+                        self.phase = DragPhase::Dragging {
+                            hand: other,
+                            device_index: other_input.device_index,
+                            c0: other_input.position_raw,
+                            last_raw: other_input.position_raw,
+                            m0: last_m,
+                            last_m,
+                            moved,
+                        };
+                        return StepAction::Idle;
+                    }
+                    // If `other` lacks valid tracking, latch it and keep the active drag stable.
                     self.set_latched_ignore(other, true);
                 }
 
@@ -301,6 +414,58 @@ impl PlayspacePersistenceController {
     }
 
     #[inline]
+    pub fn ensure_startup_pose(&mut self, pose: HmdMatrix34_t) {
+        if self.startup_pose.is_none() && pose.is_finite() {
+            self.startup_pose = Some(pose);
+        }
+    }
+
+    /// Computes a partial or full reset relative to `startup_pose` while keeping `current`'s
+    /// rotation matrix untouched. Returns `None` if already at the startup position on the
+    /// requested axes (within `1e-5` m).
+    pub fn reset_pose(
+        &mut self,
+        current: HmdMatrix34_t,
+        kind: ResetKind,
+        dashboard_visible: bool,
+    ) -> Option<(HmdMatrix34_t, PersistOp)> {
+        let startup = self.startup_pose?;
+        let mut target = current;
+        let eps = 1e-5f32;
+        let changed = match kind {
+            ResetKind::Y => {
+                let diff = (target.m[1][3] - startup.m[1][3]).abs() > eps;
+                target.m[1][3] = startup.m[1][3];
+                diff
+            }
+            ResetKind::Xz => {
+                let diff = (target.m[0][3] - startup.m[0][3]).abs() > eps
+                    || (target.m[2][3] - startup.m[2][3]).abs() > eps;
+                target.m[0][3] = startup.m[0][3];
+                target.m[2][3] = startup.m[2][3];
+                diff
+            }
+            ResetKind::All => {
+                let diff = (target.m[0][3] - startup.m[0][3]).abs() > eps
+                    || (target.m[1][3] - startup.m[1][3]).abs() > eps
+                    || (target.m[2][3] - startup.m[2][3]).abs() > eps;
+                target.m[0][3] = startup.m[0][3];
+                target.m[1][3] = startup.m[1][3];
+                target.m[2][3] = startup.m[2][3];
+                diff
+            }
+        };
+        if !changed {
+            return None;
+        }
+        let op = self.on_drag_finished(target, dashboard_visible);
+        if matches!(op, PersistOp::None) {
+            self.last_preview_pose = Some(target);
+        }
+        Some((target, op))
+    }
+
+    #[inline]
     pub fn on_preview_update(&mut self, mat: HmdMatrix34_t) {
         self.last_preview_pose = Some(mat);
         self.ever_moved = true;
@@ -383,45 +548,40 @@ mod tests {
         }
     }
 
+    fn frame(left: HandInput, right: HandInput) -> InputFrame {
+        InputFrame {
+            left,
+            right,
+            reset_y: false,
+            reset_xz: false,
+            reset_all: false,
+        }
+    }
+
     #[test]
     fn left_hand_drag_and_release_preserves_offset() {
         let mut sm = DragStateMachine::new();
         let m0 = HmdMatrix34_t::IDENTITY;
 
-        let f1 = InputFrame {
-            left: hand(true, 1, (0.0, 1.0, 0.0)),
-            right: hand(false, 2, (0.5, 1.0, 0.0)),
-        };
+        let f1 = frame(hand(true, 1, (0.0, 1.0, 0.0)), hand(false, 2, (0.5, 1.0, 0.0)));
         assert_eq!(sm.step(f1, Some(m0)), StepAction::Idle);
         assert!(sm.is_dragging());
 
         // Move left by (0.3, -0.2, 0.5), move right wildly (ignored).
-        let f2 = InputFrame {
-            left: hand(true, 1, (0.3, 0.8, 0.5)),
-            right: hand(false, 2, (9.0, 9.0, 9.0)),
-        };
+        let f2 = frame(hand(true, 1, (0.3, 0.8, 0.5)), hand(false, 2, (9.0, 9.0, 9.0)));
         let delta1 = Vec3::new(0.3f32 - 0.0f32, 0.8f32 - 1.0f32, 0.5f32 - 0.0f32);
         let expected_m1 = apply_raw_translation(&m0, delta1);
         assert_eq!(sm.step(f2, None), StepAction::UpdatePlayspace(expected_m1));
 
         // Release left -> Idle and commit final pose.
-        let f3 = InputFrame {
-            left: hand(false, 1, (0.3, 0.8, 0.5)),
-            right: hand(false, 2, (9.0, 9.0, 9.0)),
-        };
+        let f3 = frame(hand(false, 1, (0.3, 0.8, 0.5)), hand(false, 2, (9.0, 9.0, 9.0)));
         assert_eq!(sm.step(f3, None), StepAction::CommitPlayspace(expected_m1));
         assert!(!sm.is_dragging());
 
         // Re-drag with right hand starting from preserved expected_m1.
-        let f4 = InputFrame {
-            left: hand(false, 1, (0.3, 0.8, 0.5)),
-            right: hand(true, 2, (1.0, 1.0, 1.0)),
-        };
+        let f4 = frame(hand(false, 1, (0.3, 0.8, 0.5)), hand(true, 2, (1.0, 1.0, 1.0)));
         assert_eq!(sm.step(f4, Some(expected_m1)), StepAction::Idle);
-        let f5 = InputFrame {
-            left: hand(false, 1, (0.3, 0.8, 0.5)),
-            right: hand(true, 2, (1.2, 1.1, 0.75)),
-        };
+        let f5 = frame(hand(false, 1, (0.3, 0.8, 0.5)), hand(true, 2, (1.2, 1.1, 0.75)));
         let delta2 = Vec3::new(1.2f32 - 1.0f32, 1.1f32 - 1.0f32, 0.75f32 - 1.0f32);
         let expected_m2 = apply_raw_translation(&expected_m1, delta2);
         assert_eq!(sm.step(f5, None), StepAction::UpdatePlayspace(expected_m2));
@@ -432,85 +592,102 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_activation_gives_deterministic_priority_and_never_switches() {
+    fn simultaneous_activation_gives_deterministic_priority_and_latches_other_until_repressed() {
         let mut sm = DragStateMachine::new();
         let m0 = HmdMatrix34_t::IDENTITY;
 
-        // Both pressed at once -> Left wins deterministically.
-        let both = InputFrame {
-            left: hand(true, 1, (0.0, 1.0, 0.0)),
-            right: hand(true, 2, (0.5, 1.0, 0.0)),
-        };
+        // Both pressed at once -> Left wins deterministically; Right is latched until released.
+        let both = frame(hand(true, 1, (0.0, 1.0, 0.0)), hand(true, 2, (0.5, 1.0, 0.0)));
         assert_eq!(sm.step(both, Some(m0)), StepAction::Idle);
         assert_eq!(sm.active_device_hint(), Some((Hand::Left, 1)));
 
-        // Right controller moves while held: must not affect output.
-        let right_moves = InputFrame {
-            left: hand(true, 1, (0.2, 1.0, 0.0)),
-            right: hand(true, 2, (5.0, 5.0, 5.0)),
-        };
+        // Right controller moves while still held from simultaneous press: must not steal or affect output.
+        let right_moves = frame(hand(true, 1, (0.2, 1.0, 0.0)), hand(true, 2, (5.0, 5.0, 5.0)));
         let expected_m = apply_raw_translation(&m0, Vec3::new(0.2, 0.0, 0.0));
         assert_eq!(
             sm.step(right_moves, None),
             StepAction::UpdatePlayspace(expected_m)
         );
 
-        // Left releases while Right is STILL held -> must end drag cleanly without switching to Right!
-        let left_released = InputFrame {
-            left: hand(false, 1, (0.2, 1.0, 0.0)),
-            right: hand(true, 2, (5.0, 5.0, 5.0)),
-        };
+        // Left releases while Right is STILL held -> ends drag cleanly without switching to latched Right.
+        let left_released = frame(hand(false, 1, (0.2, 1.0, 0.0)), hand(true, 2, (5.0, 5.0, 5.0)));
         assert_eq!(
             sm.step(left_released, None),
             StepAction::CommitPlayspace(expected_m)
         );
         assert!(!sm.is_dragging());
-        // Still holding Right on next frame remains Idle.
         assert_eq!(sm.step(left_released, Some(m0)), StepAction::Idle);
 
         // Right releases and presses again -> now Right activates normally.
-        let right_up = InputFrame {
-            left: hand(false, 1, (0.2, 1.0, 0.0)),
-            right: hand(false, 2, (5.0, 5.0, 5.0)),
-        };
+        let right_up = frame(hand(false, 1, (0.2, 1.0, 0.0)), hand(false, 2, (5.0, 5.0, 5.0)));
         assert_eq!(sm.step(right_up, None), StepAction::Idle);
-        let right_down = InputFrame {
-            left: hand(false, 1, (0.2, 1.0, 0.0)),
-            right: hand(true, 2, (1.0, 1.0, 1.0)),
-        };
+        let right_down = frame(hand(false, 1, (0.2, 1.0, 0.0)), hand(true, 2, (1.0, 1.0, 1.0)));
         assert_eq!(sm.step(right_down, Some(m0)), StepAction::Idle);
         assert_eq!(sm.active_device_hint(), Some((Hand::Right, 2)));
     }
 
     #[test]
-    fn non_active_press_during_drag_does_not_steal_or_chain() {
+    fn opposite_hand_press_during_drag_cancels_and_hands_off_without_jump() {
         let mut sm = DragStateMachine::new();
         let m0 = HmdMatrix34_t::IDENTITY;
 
-        // Start with Right.
-        let r_down = InputFrame {
-            left: hand(false, 1, (0.0, 0.0, 0.0)),
-            right: hand(true, 2, (0.0, 1.0, 0.0)),
-        };
-        assert_eq!(sm.step(r_down, Some(m0)), StepAction::Idle);
-
-        // Left presses during active Right drag -> Right remains active.
-        let both = InputFrame {
-            left: hand(true, 1, (10.0, 10.0, 10.0)),
-            right: hand(true, 2, (0.0, 1.4, 0.0)),
-        };
+        // Start dragging with Left and move +0.4 in Y.
+        let l_down = frame(hand(true, 1, (0.0, 1.0, 0.0)), hand(false, 2, (0.5, 1.0, 0.0)));
+        assert_eq!(sm.step(l_down, Some(m0)), StepAction::Idle);
+        let l_move = frame(hand(true, 1, (0.0, 1.4, 0.0)), hand(false, 2, (0.5, 1.0, 0.0)));
         let m1 = apply_raw_translation(&m0, Vec3::new(0.0, 1.4f32 - 1.0f32, 0.0));
-        assert_eq!(sm.step(both, None), StepAction::UpdatePlayspace(m1));
+        assert_eq!(sm.step(l_move, None), StepAction::UpdatePlayspace(m1));
+
+        // Right presses while Left is held -> cancels Left and hands off to Right anchored at m1.
+        let handoff = frame(hand(true, 1, (0.0, 1.4, 0.0)), hand(true, 2, (1.0, 2.0, -1.0)));
+        assert_eq!(sm.step(handoff, None), StepAction::Idle);
         assert_eq!(sm.active_device_hint(), Some((Hand::Right, 2)));
 
-        // Right releases while Left still held -> goes Idle, commits m1, does NOT switch to Left.
-        let r_up = InputFrame {
-            left: hand(true, 1, (10.0, 10.0, 10.0)),
-            right: hand(false, 2, (0.0, 1.4, 0.0)),
-        };
-        assert_eq!(sm.step(r_up, None), StepAction::CommitPlayspace(m1));
+        // Left moving violently while still held must NOT affect Right's drag.
+        // Right moving +0.25 in X adds +0.25 on top of m1 with zero jump.
+        let r_move = frame(hand(true, 1, (9.0, 9.0, 9.0)), hand(true, 2, (1.25, 2.0, -1.0)));
+        let m2 = apply_raw_translation(&m1, Vec3::new(0.25, 0.0, 0.0));
+        assert_eq!(sm.step(r_move, None), StepAction::UpdatePlayspace(m2));
+
+        // Releasing Left keeps Right dragging.
+        let l_up = frame(hand(false, 1, (9.0, 9.0, 9.0)), hand(true, 2, (1.25, 2.0, -1.0)));
+        assert_eq!(sm.step(l_up, None), StepAction::Idle);
+        assert_eq!(sm.active_device_hint(), Some((Hand::Right, 2)));
+
+        // Pressing Left again hands back off from Right to Left cleanly.
+        let back_to_left = frame(hand(true, 1, (0.1, 0.2, 0.3)), hand(true, 2, (1.25, 2.0, -1.0)));
+        assert_eq!(sm.step(back_to_left, None), StepAction::Idle);
+        assert_eq!(sm.active_device_hint(), Some((Hand::Left, 1)));
+
+        // Releasing Left immediately without moving still commits m2 (since moved was preserved).
+        let l_rel = frame(hand(false, 1, (0.1, 0.2, 0.3)), hand(true, 2, (1.25, 2.0, -1.0)));
+        assert_eq!(sm.step(l_rel, None), StepAction::CommitPlayspace(m2));
         assert!(!sm.is_dragging());
-        assert_eq!(sm.step(r_up, Some(m1)), StepAction::Idle);
+    }
+
+    #[test]
+    fn handoff_with_invalid_pose_keeps_current_drag_stable() {
+        let mut sm = DragStateMachine::new();
+        let m0 = HmdMatrix34_t::IDENTITY;
+
+        let l_down = frame(hand(true, 1, (0.0, 1.0, 0.0)), HandInput::UNPRESSED);
+        assert_eq!(sm.step(l_down, Some(m0)), StepAction::Idle);
+
+        let invalid_r = frame(
+            hand(true, 1, (0.2, 1.0, 0.0)),
+            HandInput {
+                pressed: true,
+                device_index: 2,
+                pose_valid: false,
+                position_raw: Vec3::ZERO,
+            },
+        );
+        let expected_m = apply_raw_translation(&m0, Vec3::new(0.2, 0.0, 0.0));
+        assert_eq!(
+            sm.step(invalid_r, None),
+            StepAction::UpdatePlayspace(expected_m)
+        );
+        assert_eq!(sm.active_device_hint(), Some((Hand::Left, 1)));
     }
 
     #[test]
@@ -519,49 +696,46 @@ mod tests {
         let m0 = HmdMatrix34_t::IDENTITY;
 
         // Capture at (0, 1, 0).
-        let f1 = InputFrame {
-            left: hand(true, 1, (0.0, 1.0, 0.0)),
-            right: HandInput::UNPRESSED,
-        };
+        let f1 = frame(hand(true, 1, (0.0, 1.0, 0.0)), HandInput::UNPRESSED);
         assert_eq!(sm.step(f1, Some(m0)), StepAction::Idle);
 
         // Drag to (0.5, 1, 0).
-        let f2 = InputFrame {
-            left: hand(true, 1, (0.5, 1.0, 0.0)),
-            right: HandInput::UNPRESSED,
-        };
+        let f2 = frame(hand(true, 1, (0.5, 1.0, 0.0)), HandInput::UNPRESSED);
         let preserved_m = apply_raw_translation(&m0, Vec3::new(0.5, 0.0, 0.0));
         assert_eq!(sm.step(f2, None), StepAction::UpdatePlayspace(preserved_m));
 
-        // Tracking lost (pose_valid = false) while held -> AbortDrag, back to Idle.
-        let f_lost = InputFrame {
-            left: HandInput {
+        // Tracking lost (pose_valid = false) while held (and Right is unpressed) -> AbortDrag, back to Idle.
+        let f_lost = frame(
+            HandInput {
                 pressed: true,
                 device_index: 1,
                 pose_valid: false,
                 position_raw: Vec3::new(99.0, 99.0, 99.0),
             },
-            right: hand(true, 2, (0.0, 0.0, 0.0)),
-        };
+            HandInput::UNPRESSED,
+        );
         assert_eq!(sm.step(f_lost, None), StepAction::AbortDrag);
         assert!(!sm.is_dragging());
 
-        // Right hand still cannot hijack while suspended left is held & invalid.
-        assert_eq!(sm.step(f_lost, Some(preserved_m)), StepAction::Idle);
+        // Right hand pressing while suspended Left is held & invalid still cannot hijack.
+        let f_lost_with_right = frame(
+            HandInput {
+                pressed: true,
+                device_index: 1,
+                pose_valid: false,
+                position_raw: Vec3::new(99.0, 99.0, 99.0),
+            },
+            hand(true, 2, (0.0, 0.0, 0.0)),
+        );
+        assert_eq!(sm.step(f_lost_with_right, Some(preserved_m)), StepAction::Idle);
 
         // Tracking recovers at completely different raw position (2.0, 1.0, 0.0):
         // Must perform a fresh capture with preserved_m and c0=(2,1,0), producing ZERO jump!
-        let f_recover = InputFrame {
-            left: hand(true, 1, (2.0, 1.0, 0.0)),
-            right: hand(true, 2, (0.0, 0.0, 0.0)),
-        };
+        let f_recover = frame(hand(true, 1, (2.0, 1.0, 0.0)), hand(true, 2, (0.0, 0.0, 0.0)));
         assert_eq!(sm.step(f_recover, Some(preserved_m)), StepAction::Idle);
 
         // Moving +0.1 in Z from new capture adds +0.1 to preserved_m.
-        let f_after = InputFrame {
-            left: hand(true, 1, (2.0, 1.0, 0.1)),
-            right: hand(true, 2, (0.0, 0.0, 0.0)),
-        };
+        let f_after = frame(hand(true, 1, (2.0, 1.0, 0.1)), hand(true, 2, (0.0, 0.0, 0.0)));
         let expected_final = apply_raw_translation(&preserved_m, Vec3::new(0.0, 0.0, 0.1));
         assert_eq!(sm.step(f_after, None), StepAction::UpdatePlayspace(expected_final));
         assert_eq!(expected_final.translation(), Vec3::new(0.5, 0.0, 0.1));
@@ -574,13 +748,7 @@ mod tests {
         let c0 = (0.1234, 1.2345, -0.5678);
 
         assert_eq!(
-            sm.step(
-                InputFrame {
-                    left: hand(true, 1, c0),
-                    right: HandInput::UNPRESSED
-                },
-                Some(m0)
-            ),
+            sm.step(frame(hand(true, 1, c0), HandInput::UNPRESSED), Some(m0)),
             StepAction::Idle
         );
 
@@ -588,22 +756,10 @@ mod tests {
         for i in 1..10_000 {
             let offset = (i as f32) * 0.00013;
             let pos = (c0.0 + offset, c0.1 - offset * 0.5, c0.2 + offset * 0.25);
-            let _ = sm.step(
-                InputFrame {
-                    left: hand(true, 1, pos),
-                    right: HandInput::UNPRESSED,
-                },
-                None,
-            );
+            let _ = sm.step(frame(hand(true, 1, pos), HandInput::UNPRESSED), None);
         }
 
-        let final_step = sm.step(
-            InputFrame {
-                left: hand(true, 1, c0),
-                right: HandInput::UNPRESSED,
-            },
-            None,
-        );
+        let final_step = sm.step(frame(hand(true, 1, c0), HandInput::UNPRESSED), None);
         assert_eq!(final_step, StepAction::UpdatePlayspace(m0));
     }
 
@@ -611,18 +767,12 @@ mod tests {
     fn stationary_held_controller_skips_redundant_updates() {
         let mut sm = DragStateMachine::new();
         let m0 = HmdMatrix34_t::IDENTITY;
-        let f = InputFrame {
-            left: hand(true, 1, (0.2, 1.0, -0.3)),
-            right: HandInput::UNPRESSED,
-        };
+        let f = frame(hand(true, 1, (0.2, 1.0, -0.3)), HandInput::UNPRESSED);
         assert_eq!(sm.step(f, Some(m0)), StepAction::Idle);
         assert!(sm.is_dragging());
         assert_eq!(sm.step(f, None), StepAction::Idle);
         assert!(sm.is_dragging());
-        let released = InputFrame {
-            left: hand(false, 1, (0.2, 1.0, -0.3)),
-            right: HandInput::UNPRESSED,
-        };
+        let released = frame(hand(false, 1, (0.2, 1.0, -0.3)), HandInput::UNPRESSED);
         assert_eq!(sm.step(released, None), StepAction::Idle);
         assert!(!sm.is_dragging());
     }
@@ -631,25 +781,120 @@ mod tests {
     fn sub_2mm_button_tap_skips_preview_until_threshold_crossed() {
         let mut sm = DragStateMachine::new();
         let m0 = HmdMatrix34_t::IDENTITY;
-        let down = InputFrame {
-            left: hand(true, 1, (0.0, 1.0, 0.0)),
-            right: HandInput::UNPRESSED,
-        };
+        let down = frame(hand(true, 1, (0.0, 1.0, 0.0)), HandInput::UNPRESSED);
         assert_eq!(sm.step(down, Some(m0)), StepAction::Idle);
 
         // 1mm tremor stays Idle without emitting UpdatePlayspace.
-        let tiny = InputFrame {
-            left: hand(true, 1, (0.001, 1.0005, 0.0)),
-            right: HandInput::UNPRESSED,
-        };
+        let tiny = frame(hand(true, 1, (0.001, 1.0005, 0.0)), HandInput::UNPRESSED);
         assert_eq!(sm.step(tiny, None), StepAction::Idle);
 
         // Releasing after tiny tremor also stays Idle without emitting CommitPlayspace.
-        let up = InputFrame {
-            left: hand(false, 1, (0.001, 1.0005, 0.0)),
-            right: HandInput::UNPRESSED,
-        };
+        let up = frame(hand(false, 1, (0.001, 1.0005, 0.0)), HandInput::UNPRESSED);
         assert_eq!(sm.step(up, None), StepAction::Idle);
+    }
+
+    #[test]
+    fn reset_actions_are_rising_edge_triggered_and_cancel_active_drag() {
+        let mut sm = DragStateMachine::new();
+        let m0 = HmdMatrix34_t::IDENTITY;
+
+        // Start dragging Left.
+        let l_down = frame(hand(true, 1, (0.0, 1.0, 0.0)), HandInput::UNPRESSED);
+        assert_eq!(sm.step(l_down, Some(m0)), StepAction::Idle);
+        assert!(sm.is_dragging());
+
+        // Press reset_y while holding Left -> ends drag, latches Left, emits ResetPlayspace(Y).
+        let reset_y_held = InputFrame {
+            left: hand(true, 1, (0.2, 1.5, -0.3)),
+            right: HandInput::UNPRESSED,
+            reset_y: true,
+            reset_xz: false,
+            reset_all: false,
+        };
+        assert_eq!(
+            sm.step(reset_y_held, Some(m0)),
+            StepAction::ResetPlayspace(ResetKind::Y)
+        );
+        assert!(!sm.is_dragging());
+
+        // Holding reset_y + Left on next tick does NOT re-trigger reset or restart drag.
+        assert_eq!(sm.step(reset_y_held, Some(m0)), StepAction::Idle);
+        assert!(!sm.is_dragging());
+
+        // Simultaneous resets prioritize All > Xz > Y.
+        let all_and_xz = InputFrame {
+            left: HandInput::UNPRESSED,
+            right: HandInput::UNPRESSED,
+            reset_y: false,
+            reset_xz: true,
+            reset_all: true,
+        };
+        assert_eq!(
+            sm.step(all_and_xz, Some(m0)),
+            StepAction::ResetPlayspace(ResetKind::All)
+        );
+        assert_eq!(sm.step(all_and_xz, Some(m0)), StepAction::Idle);
+
+        // Xz works cleanly after release.
+        assert_eq!(sm.step(InputFrame::IDLE, None), StepAction::Idle);
+        let xz = InputFrame {
+            left: HandInput::UNPRESSED,
+            right: HandInput::UNPRESSED,
+            reset_y: false,
+            reset_xz: true,
+            reset_all: false,
+        };
+        assert_eq!(
+            sm.step(xz, Some(m0)),
+            StepAction::ResetPlayspace(ResetKind::Xz)
+        );
+    }
+
+    #[test]
+    fn reset_pose_restores_only_requested_axes_and_preserves_rotation() {
+        let startup = HmdMatrix34_t {
+            m: [
+                [0.0, 0.0, 1.0, 1.0],
+                [0.0, 1.0, 0.0, 2.0],
+                [-1.0, 0.0, 0.0, 3.0],
+            ],
+        };
+        let rotated_current = HmdMatrix34_t {
+            m: [
+                [1.0, 0.0, 0.0, 1.5],
+                [0.0, 1.0, 0.0, 2.75],
+                [0.0, 0.0, 1.0, 3.25],
+            ],
+        };
+        let mut ctrl = PlayspacePersistenceController::new(Some(startup));
+
+        // Reset Y only -> Y=2.0, X/Z unchanged, rotation unchanged.
+        let (ry, op_y) = ctrl
+            .reset_pose(rotated_current, ResetKind::Y, false)
+            .expect("Y differs");
+        assert_eq!(ry.translation(), Vec3::new(1.5, 2.0, 3.25));
+        assert_eq!(ry.m[0][0], 1.0);
+        assert_eq!(op_y, PersistOp::CommitNow(ry));
+        // Repeating Y reset on ry is a no-op.
+        assert!(ctrl.reset_pose(ry, ResetKind::Y, false).is_none());
+
+        // Reset XZ only -> X=1.0, Z=3.0, Y unchanged.
+        let (rxz, op_xz) = ctrl
+            .reset_pose(rotated_current, ResetKind::Xz, true)
+            .expect("XZ differs");
+        assert_eq!(rxz.translation(), Vec3::new(1.0, 2.75, 3.0));
+        assert_eq!(op_xz, PersistOp::None);
+        assert!(ctrl.has_pending_commit());
+        assert_eq!(ctrl.poll_deferred_commit(false), PersistOp::CommitNow(rxz));
+
+        // Reset All -> X=1.0, Y=2.0, Z=3.0, rotation preserved.
+        let (rall, op_all) = ctrl
+            .reset_pose(rotated_current, ResetKind::All, false)
+            .expect("All differs");
+        assert_eq!(rall.translation(), Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(rall.m[0][0], 1.0);
+        assert_eq!(op_all, PersistOp::CommitNow(rall));
+        assert!(ctrl.reset_pose(rall, ResetKind::All, false).is_none());
     }
 
     /// Models SteamVR `vrserver` + `vrcompositor` chaperone preview/commit ownership rules.
@@ -729,6 +974,16 @@ mod tests {
                 let op = ctrl.on_drag_finished(m, server.dashboard_open);
                 server.dispatch_op(op);
             }
+            StepAction::ResetPlayspace(kind) => {
+                if let Some((target, op)) =
+                    ctrl.reset_pose(server.working_pose, kind, server.dashboard_open)
+                {
+                    match op {
+                        PersistOp::CommitNow(m) => server.commit_and_hide(m),
+                        PersistOp::None => server.apply_preview(target),
+                    }
+                }
+            }
             StepAction::AbortDrag => {
                 let op = ctrl.on_drag_aborted(server.dashboard_open);
                 server.dispatch_op(op);
@@ -750,6 +1005,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (0.0, 1.0, 0.0)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         run_step_on_fake(
@@ -759,6 +1017,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (0.25, 1.4, -0.3)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         let dragged_pose = server.live_pose;
@@ -771,6 +1032,9 @@ mod tests {
             InputFrame {
                 left: hand(false, 1, (0.25, 1.4, -0.3)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
 
@@ -797,6 +1061,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (0.0, 1.0, 0.0)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         run_step_on_fake(
@@ -806,6 +1073,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (0.0, 1.5, 0.0)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         let dragged_pose = server.live_pose;
@@ -818,6 +1088,9 @@ mod tests {
             InputFrame {
                 left: hand(false, 1, (0.0, 1.5, 0.0)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
 
@@ -844,6 +1117,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (0.0, 1.0, 0.0)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         run_step_on_fake(
@@ -853,6 +1129,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (0.15, 0.85, 0.2)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         let dragged_pose = server.live_pose;
@@ -865,6 +1144,9 @@ mod tests {
             InputFrame {
                 left: hand(false, 1, (0.15, 0.85, 0.2)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         assert!(ctrl.has_pending_commit());
@@ -907,6 +1189,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (0.0, 1.0, 0.0)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         run_step_on_fake(
@@ -916,6 +1201,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (-0.2, 1.3, 0.4)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         let dragged_pose = server.live_pose;
@@ -927,6 +1215,9 @@ mod tests {
             InputFrame {
                 left: hand(false, 1, (-0.2, 1.3, 0.4)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         assert!(ctrl.has_pending_commit());
@@ -958,6 +1249,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (0.0, 1.0, 0.0)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         run_step_on_fake(
@@ -967,6 +1261,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (0.1, 1.25, -0.1)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         run_step_on_fake(
@@ -976,6 +1273,9 @@ mod tests {
             InputFrame {
                 left: hand(false, 1, (0.1, 1.25, -0.1)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
 
@@ -1000,6 +1300,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (0.0, 1.0, 0.0)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         run_step_on_fake(
@@ -1009,6 +1312,9 @@ mod tests {
             InputFrame {
                 left: hand(true, 1, (0.0, 0.7, 0.0)),
                 right: HandInput::UNPRESSED,
+                reset_y: false,
+                reset_xz: false,
+                reset_all: false,
             },
         );
         let dragged_pose = server.live_pose;

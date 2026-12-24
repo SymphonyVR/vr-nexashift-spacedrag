@@ -6,7 +6,7 @@
         {
           "inputs": {
             "click": {
-              "output": "/actions/main/in/space_drag"
+              "output": "/actions/main/in/space_drag_left"
             }
           },
           "mode": "trackpad",
@@ -15,7 +15,7 @@
         {
           "inputs": {
             "click": {
-              "output": "/actions/main/in/space_drag"
+              "output": "/actions/main/in/space_drag_right"
             }
           },
           "mode": "trackpad",
@@ -24,7 +24,7 @@
         {
           "inputs": {
             "double": {
-              "output": "/actions/main/in/space_drag"
+              "output": "/actions/main/in/space_drag_left"
             }
           },
           "mode": "button",
@@ -34,7 +34,7 @@
         {
           "inputs": {
             "double": {
-              "output": "/actions/main/in/space_drag"
+              "output": "/actions/main/in/space_drag_right"
             }
           },
           "mode": "button",

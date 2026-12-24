@@ -4,15 +4,16 @@ A lightweight, headless `#![no_std]` Rust utility for 1:1 3D SteamVR playspace d
 
 ## Highlights
 
-- **1:1 Playspace Dragging:** Grab any point in 3D space with a controller and move your standing playspace without cumulative floating-point drift.
+- **1:1 Playspace Dragging & Hand Intercalation:** Grab any point in 3D space with Left or Right controller without cumulative floating-point drift. Pressing the opposite hand's drag binding cancels the current hand and hands off seamlessly at the current pose with zero jump.
+- **Explicit Left/Right & Reset Bindings:** Exposes separate `Space Drag (Left)` and `Space Drag (Right)` actions plus optional `Reset Height (Y)`, `Reset Sides (X/Z)`, and `Reset Position (All)` actions in SteamVR's Controller Bindings UI.
 - **Works In-Game & in the SteamVR Dashboard:** Normal SteamVR background apps stop receiving controller actions whenever the Dashboard opens. NexaShift automatically falls back to reading your bound controller buttons from SteamVR's shared memory so you can drag anywhere.
 - **~0.0% Idle CPU at Headset Refresh Rate:** Uses a high-resolution OS timer (every `8–12 ms`, matching `90–144 Hz` headsets) and checks only a few bytes of read-only shared memory with runtime-detected SIMD (`fearless_simd`), skipping SteamVR's heavier input API until a button actually changes.
-- **Never Shifts Your Position When Closing Mid-Session (Room Center Restored Only on SteamVR Shutdown):** Active dragging uses `ShowWorkingSetPreview` for zero-commit frame smoothness, then commits your final dragged pose and hides the preview lock on drag release (deferred while the SteamVR Dashboard is open so the Dashboard never resets mid-interaction). Closing or killing NexaShift mid-session keeps your current VR position untouched, and SteamVR restores your original calibrated room center on `VR_EVENT_QUIT`.
+- **Safe Persistence with Virtual Desktop / Read-Only Chaperone Fallback:** Active dragging uses `ShowWorkingSetPreview` for zero-commit frame smoothness. On the first release, NexaShift verifies that `CommitWorkingCopy` actually persisted before calling `HideWorkingSetPreview` (deferred while the Dashboard is open). When SteamVR fails to persist (e.g., `driver_oculus.vrchap` under Virtual Desktop), NexaShift switches once to session-preview mode so your dragged pose stays put across releases with zero extra commit churn.
 - **Zero Heap Allocations (`#![no_std]`):** Written in pure `#![no_std]` Rust without `alloc`, calling OpenVR and OS APIs directly via C FFI.
 
 ## Default Controls
 
-Defined in [manifest/actions.json](manifest/actions.json) and editable anytime in SteamVR's **Controller Bindings** UI:
+Defined in [manifest/actions.json](manifest/actions.json) and editable anytime in SteamVR's **Controller Bindings** UI (`Space Drag (Left)` and `Space Drag (Right)` are bound separately; `Reset Height (Y)`, `Reset Sides (X/Z)`, and `Reset Position (All)` are left unbound by default so game inputs are never blocked):
 
 | Controller Profile | Click & Hold | Double-Press & Hold |
 | --- | --- | --- |

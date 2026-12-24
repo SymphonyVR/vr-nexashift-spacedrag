@@ -4,7 +4,7 @@
 use core::fmt::Write;
 
 use nexashift::math::{HmdMatrix34_t, SimdMath, Vec3};
-use nexashift::openvr::{OpenVrError, OpenVrSession, ShmMonitorManager};
+use nexashift::openvr::{OpenVrError, OpenVrSession, ShmMonitorManager, set_steamvr_autolaunch};
 use nexashift::platform::{
     MonotonicClock, ReactiveWaiter, StackBuf, WaitOutcome, command_line_has_flag,
     install_signal_handlers, is_running, is_vrserver_running, query_chaperone_file_stamp,
@@ -357,6 +357,9 @@ fn run_bench(simd: SimdMath) -> i32 {
                 position_raw: Vec3::new(offset, 1.0 + offset, -offset),
             },
             right: HandInput::UNPRESSED,
+            reset_y: false,
+            reset_xz: false,
+            reset_all: false,
         };
         if let StepAction::UpdatePlayspace(m) = drag_sm.step_with(sim_frame, || Some(m0)) {
             session.apply_working_standing_pose(&m);
@@ -459,14 +462,34 @@ fn handle_step_action(
             if let PersistOp::CommitNow(c) =
                 persistence.on_drag_finished(m, session.is_dashboard_visible())
             {
-                session.commit_working_standing_pose(&c);
+                let _ = session.commit_working_standing_pose(&c);
+            }
+        }
+        StepAction::ResetPlayspace(kind) => {
+            if let Some(current) = session
+                .peek_working_standing_pose()
+                .or_else(|| session.get_working_standing_pose())
+            {
+                persistence.ensure_startup_pose(current);
+                if let Some((target, op)) =
+                    persistence.reset_pose(current, kind, session.is_dashboard_visible())
+                {
+                    match op {
+                        PersistOp::CommitNow(c) => {
+                            let _ = session.commit_working_standing_pose(&c);
+                        }
+                        PersistOp::None => {
+                            session.apply_working_standing_pose(&target);
+                        }
+                    }
+                }
             }
         }
         StepAction::AbortDrag => {
             if let PersistOp::CommitNow(c) =
                 persistence.on_drag_aborted(session.is_dashboard_visible())
             {
-                session.commit_working_standing_pose(&c);
+                let _ = session.commit_working_standing_pose(&c);
             }
         }
     }
@@ -528,6 +551,7 @@ fn run_daemon(simd: SimdMath) -> i32 {
         }
     };
 
+    let _ = session.ensure_autolaunch_live();
     let startup_pose = session.get_working_standing_pose();
     let _ = session.sample_inputs(None, None, 0);
     let clock = MonotonicClock::new();
@@ -607,11 +631,17 @@ fn run_daemon(simd: SimdMath) -> i32 {
     }
     if steamvr_quitting {
         if let PersistOp::CommitNow(m) = persistence.on_steamvr_quit() {
-            session.commit_working_standing_pose(&m);
+            if session.commit_persist_supported() {
+                let _ = session.commit_working_standing_pose(&m);
+            } else {
+                session.restore_working_preview();
+            }
         }
         session.acknowledge_quit_exiting();
-    } else if let PersistOp::CommitNow(m) = persistence.on_app_exit() {
-        session.commit_working_standing_pose(&m);
+    } else if session.commit_persist_supported()
+        && let PersistOp::CommitNow(m) = persistence.on_app_exit()
+    {
+        let _ = session.commit_working_standing_pose(&m);
     }
 
     0
@@ -629,6 +659,12 @@ fn app_main() -> i32 {
         return 0;
     }
     if command_line_has_flag(b"--install") {
+        if is_vrserver_running() && set_steamvr_autolaunch(true).is_ok() {
+            print_out(format_args!(
+                "nexashift: registered with SteamVR auto-launch (nexashift.spacedrag)\n"
+            ));
+            return 0;
+        }
         return match register_autolaunch() {
             Ok(()) => {
                 print_out(format_args!(

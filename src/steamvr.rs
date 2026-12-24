@@ -47,22 +47,205 @@ fn eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if haystack.len() < needle.len() {
-        return false;
+fn count_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return 0;
     }
     let limit = haystack.len() - needle.len();
-    let mut i = 0;
+    let mut count = 0usize;
+    let mut i = 0usize;
     while i <= limit {
         if eq_ignore_ascii_case(&haystack[i..i + needle.len()], needle) {
-            return true;
+            count += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn unescape_json_string(raw_inner: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let mut pos = 0usize;
+    while i < raw_inner.len() {
+        let b = if raw_inner[i] == b'\\' {
+            i += 1;
+            if i >= raw_inner.len() {
+                return None;
+            }
+            match raw_inner[i] {
+                b'\\' => b'\\',
+                b'/' => b'/',
+                b'"' => b'"',
+                other => other,
+            }
+        } else {
+            raw_inner[i]
+        };
+        if pos >= out.len() {
+            return None;
+        }
+        out[pos] = b;
+        pos += 1;
+        i += 1;
+    }
+    Some(pos)
+}
+
+/// Calls `on_stale` with each NUL-terminated path in `appconfig.json` that references
+/// `nexashift.vrmanifest` and differs from `current_path` (case-insensitive, slash-normalized).
+pub fn for_each_stale_manifest_path<F>(current_path: &[u8], mut on_stale: F)
+where
+    F: FnMut(&[u8]),
+{
+    let mut config_buf = StackBuf::<520>::new();
+    if !get_steamvr_config_dir(&mut config_buf) {
+        return;
+    }
+    let Ok(config_dir) = core::str::from_utf8(config_buf.as_bytes()) else {
+        return;
+    };
+    let mut appconfig_path = StackBuf::<520>::new();
+    if write!(appconfig_path, "{}{}appconfig.json", config_dir, PATH_SEP).is_err() {
+        return;
+    }
+    let current = strip_nul(current_path);
+    with_scratch_buffer(65536, |in_buf| {
+        let Some(n) = read_file_exact_checked(appconfig_path.as_bytes(), in_buf) else {
+            return;
+        };
+        let existing = &in_buf[..n];
+        let Some((open_b, close_b)) = find_manifest_paths_array_bounds(existing) else {
+            return;
+        };
+        let inner = &existing[open_b + 1..close_b];
+        let mut i = 0usize;
+        while i < inner.len() {
+            if inner[i] == b'"' {
+                let lit_start = i + 1;
+                i += 1;
+                while i < inner.len() {
+                    if inner[i] == b'\\' {
+                        if i + 1 >= inner.len() {
+                            return;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if inner[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= inner.len() {
+                    return;
+                }
+                let raw_inner = &inner[lit_start..i];
+                i += 1;
+                if contains_ignore_ascii_case(raw_inner, MANIFEST_FILENAME.as_bytes()) {
+                    let mut decoded = [0u8; 520];
+                    if let Some(len) = unescape_json_string(raw_inner, &mut decoded[..519]) {
+                        let candidate = &decoded[..len];
+                        if !paths_equal_ascii(candidate, current) {
+                            decoded[len] = 0;
+                            on_stale(&decoded[..=len]);
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    });
+}
+
+fn paths_equal_ascii(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        let ca = if a[i] == b'/' { b'\\' } else { a[i] };
+        let cb = if b[i] == b'/' { b'\\' } else { b[i] };
+        if !ca.eq_ignore_ascii_case(&cb) {
+            return false;
         }
         i += 1;
     }
-    false
+    true
+}
+
+/// Returns `true` if `appconfig.json` already contains strictly one `nexashift.vrmanifest` entry
+/// matching `current_path`.
+pub fn is_only_current_manifest_registered(current_path: &[u8]) -> bool {
+    let mut config_buf = StackBuf::<520>::new();
+    if !get_steamvr_config_dir(&mut config_buf) {
+        return false;
+    }
+    let Ok(config_dir) = core::str::from_utf8(config_buf.as_bytes()) else {
+        return false;
+    };
+    let mut appconfig_path = StackBuf::<520>::new();
+    if write!(appconfig_path, "{}{}appconfig.json", config_dir, PATH_SEP).is_err() {
+        return false;
+    }
+    let current = strip_nul(current_path);
+    let mut matched = false;
+    with_scratch_buffer(65536, |in_buf| {
+        let Some(n) = read_file_exact_checked(appconfig_path.as_bytes(), in_buf) else {
+            return;
+        };
+        let existing = &in_buf[..n];
+        let Some((open_b, close_b)) = find_manifest_paths_array_bounds(existing) else {
+            return;
+        };
+        let inner = &existing[open_b + 1..close_b];
+        let mut total_nexa = 0usize;
+        let mut has_current = false;
+        let mut i = 0usize;
+        while i < inner.len() {
+            if inner[i] == b'"' {
+                let lit_start = i + 1;
+                i += 1;
+                while i < inner.len() {
+                    if inner[i] == b'\\' {
+                        if i + 1 >= inner.len() {
+                            return;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if inner[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= inner.len() {
+                    return;
+                }
+                let raw_inner = &inner[lit_start..i];
+                i += 1;
+                if contains_ignore_ascii_case(raw_inner, MANIFEST_FILENAME.as_bytes()) {
+                    total_nexa += 1;
+                    let mut decoded = [0u8; 520];
+                    if let Some(len) = unescape_json_string(raw_inner, &mut decoded)
+                        && paths_equal_ascii(&decoded[..len], current)
+                    {
+                        has_current = true;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        matched = total_nexa == 1 && has_current;
+    });
+    matched
+}
+
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    count_ignore_ascii_case(haystack, needle) > 0
 }
 
 fn strip_nul(bytes: &[u8]) -> &[u8] {
@@ -510,7 +693,7 @@ fn update_appconfig_file(config_dir: &str, add_manifest_path: Option<&[u8]>) -> 
         let existing = &in_buf[..n];
 
         if let Some(target_path) = add_manifest_path {
-            if n > 0 && contains_ignore_ascii_case(existing, MANIFEST_FILENAME.as_bytes()) {
+            if n > 0 && count_ignore_ascii_case(existing, MANIFEST_FILENAME.as_bytes()) == 1 {
                 let mut check_esc = StackBuf::<1040>::new();
                 let mut pos = 0usize;
                 let mut tmp = [0u8; 1040];
@@ -708,5 +891,31 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn deduplicates_multiple_old_and_new_entries_and_normalizes_slashes() {
+        assert!(paths_equal_ascii(
+            b"D:\\vr\\nexashift/manifest/nexashift.vrmanifest",
+            b"d:\\vr\\nexashift\\manifest\\nexashift.vrmanifest",
+        ));
+        let mut out = [0u8; 512];
+        let input = br#"{
+   "manifest_paths" : [
+      "D:\\Old\\manifest\\nexashift.vrmanifest",
+      "D:\\New\\manifest\\nexashift.vrmanifest"
+   ]
+}"#;
+        let n = update_appconfig_manifest_paths(
+            input,
+            MANIFEST_FILENAME.as_bytes(),
+            Some(b"D:\\New\\manifest\\nexashift.vrmanifest"),
+            &mut out,
+        )
+        .expect("should deduplicate");
+        let res = &out[..n];
+        assert_eq!(count_ignore_ascii_case(res, MANIFEST_FILENAME.as_bytes()), 1);
+        assert!(find_subslice(res, b"D:\\\\Old\\\\manifest\\\\nexashift.vrmanifest").is_none());
+        assert!(find_subslice(res, b"D:\\\\New\\\\manifest\\\\nexashift.vrmanifest").is_some());
     }
 }
