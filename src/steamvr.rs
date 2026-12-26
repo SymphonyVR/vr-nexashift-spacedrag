@@ -93,6 +93,8 @@ fn unescape_json_string(raw_inner: &[u8], out: &mut [u8]) -> Option<usize> {
     Some(pos)
 }
 
+const APPCONFIG_MAX_BYTES: usize = 262_144;
+
 /// Calls `on_stale` with each NUL-terminated path in `appconfig.json` that references
 /// `nexashift.vrmanifest` and differs from `current_path` (case-insensitive, slash-normalized).
 pub fn for_each_stale_manifest_path<F>(current_path: &[u8], mut on_stale: F)
@@ -111,7 +113,7 @@ where
         return;
     }
     let current = strip_nul(current_path);
-    with_scratch_buffer(65536, |in_buf| {
+    with_scratch_buffer(APPCONFIG_MAX_BYTES, |in_buf| {
         let Some(n) = read_file_exact_checked(appconfig_path.as_bytes(), in_buf) else {
             return;
         };
@@ -192,7 +194,7 @@ pub fn is_only_current_manifest_registered(current_path: &[u8]) -> bool {
     }
     let current = strip_nul(current_path);
     let mut matched = false;
-    with_scratch_buffer(65536, |in_buf| {
+    with_scratch_buffer(APPCONFIG_MAX_BYTES, |in_buf| {
         let Some(n) = read_file_exact_checked(appconfig_path.as_bytes(), in_buf) else {
             return;
         };
@@ -684,8 +686,8 @@ fn update_appconfig_file(config_dir: &str, add_manifest_path: Option<&[u8]>) -> 
     }
 
     let mut success = false;
-    with_scratch_buffer(131072, |scratch| {
-        let (in_buf, out_buf) = scratch.split_at_mut(65536);
+    with_scratch_buffer(APPCONFIG_MAX_BYTES * 2, |scratch| {
+        let (in_buf, out_buf) = scratch.split_at_mut(APPCONFIG_MAX_BYTES);
 
         let Some(n) = read_file_exact_checked(appconfig_path.as_bytes(), in_buf) else {
             return;

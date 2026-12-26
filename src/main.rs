@@ -551,7 +551,10 @@ fn run_daemon(simd: SimdMath) -> i32 {
         }
     };
 
-    let _ = session.ensure_autolaunch_live();
+    if let Err(e) = session.ensure_autolaunch_live() {
+        print_err(format_args!("nexashift[warn]: auto-launch registration failed: "));
+        print_openvr_error(e);
+    }
     let startup_pose = session.get_working_standing_pose();
     let _ = session.sample_inputs(None, None, 0);
     let clock = MonotonicClock::new();
