@@ -2264,25 +2264,6 @@ pub fn get_chaperone_backup_path(out: &mut StackBuf<620>) -> bool {
     out.push_bytes(chap.as_bytes()) && out.push_bytes(b".nexashift.bak")
 }
 
-/// Atomically snapshots the current `chaperone_info.vrchap` into `chaperone_info.vrchap.nexashift.bak`
-/// only when it looks like valid chaperone JSON.
-pub fn backup_chaperone_file() -> bool {
-    let mut chap = StackBuf::<600>::new();
-    let mut bak = StackBuf::<620>::new();
-    if !imp::get_chaperone_file_path(&mut chap) || !get_chaperone_backup_path(&mut bak) {
-        return false;
-    }
-    let mut ok = false;
-    imp::with_scratch_buffer(CHAPERONE_MAX_BYTES, |buf| {
-        if let Some(n) = imp::read_file_exact_checked(chap.as_bytes(), buf)
-            && is_plausible_chaperone_json(&buf[..n])
-        {
-            ok = imp::write_file_atomic(bak.as_bytes(), &buf[..n]);
-        }
-    });
-    ok
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChaperoneRepairOutcome {
     Healthy,

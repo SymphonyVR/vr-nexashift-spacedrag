@@ -1126,9 +1126,9 @@ impl OpenVrSession {
             return false;
         }
 
-        // Snapshot valid chaperone_info.vrchap in memory (and update durable .nexashift.bak)
-        // before calling CommitWorkingCopy, so a race with a full disk can be rolled back
-        // immediately instead of leaving a 0-byte file on disk.
+        // Snapshot valid chaperone_info.vrchap in memory before calling CommitWorkingCopy so a
+        // race with a full disk can be rolled back immediately. Durable .nexashift.bak is written
+        // once after a verified commit (cutting backup disk writes in half).
         let mut chap_path = StackBuf::<600>::new();
         let mut bak_path = StackBuf::<620>::new();
         let have_chap_path = get_chaperone_file_path(&mut chap_path);
@@ -1144,11 +1144,6 @@ impl OpenVrSession {
             } else {
                 None
             };
-            if let Some(n) = snap_len
-                && have_bak_path
-            {
-                let _ = write_file_atomic(bak_path.as_bytes(), &snapshot_buf[..n]);
-            }
 
             committed = unsafe {
                 ((*self.chaperone_setup).set_working_standing_zero_pose_to_raw_tracking_pose)(mat);
