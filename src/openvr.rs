@@ -5,9 +5,12 @@ use core::mem::{MaybeUninit, size_of};
 
 use crate::math::{HmdMatrix34_t, SimdMath, Vec3};
 use crate::platform::{
-    DynamicLibrary, MappedReadOnlyShm, MonotonicClock, ProcessWaitHandle, StackBuf,
-    find_connected_vrserver_shm, open_property_container_shm, query_chaperone_file_stamp,
-    resolve_action_manifest_path, resolve_vrmanifest_path, write_stderr,
+    CHAPERONE_MAX_BYTES, ChaperoneRepairOutcome, DynamicLibrary, MappedReadOnlyShm,
+    MonotonicClock, ProcessWaitHandle, StackBuf, find_connected_vrserver_shm,
+    get_chaperone_backup_path, get_chaperone_file_path, is_plausible_chaperone_json,
+    open_property_container_shm, query_chaperone_file_stamp, query_chaperone_free_bytes,
+    read_file_exact_checked, repair_chaperone_file_if_broken, resolve_action_manifest_path,
+    resolve_vrmanifest_path, with_scratch_buffer, write_file_atomic, write_stderr,
 };
 use crate::state::{Hand, HandInput, INVALID_DEVICE_INDEX, InputAction, InputFrame};
 
@@ -338,6 +341,8 @@ const ACTION_NAMES_NUL: [&[u8]; 5] = [
     b"/actions/main/in/reset_all\0",
 ];
 
+const MIN_FREE_BYTES_FOR_COMMIT: u64 = 1_048_576;
+
 const PERSIST_RETRY_BACKOFF_NS: [u64; 3] = [
     15_000_000_000,
     30_000_000_000,
@@ -373,6 +378,7 @@ pub struct OpenVrSession {
     bindings_dirty: Cell<bool>,
     persist_state: Cell<PersistState>,
     warned_preview_only: Cell<bool>,
+    last_known_pose: Cell<Option<HmdMatrix34_t>>,
 }
 
 impl OpenVrSession {
@@ -502,6 +508,7 @@ impl OpenVrSession {
             bindings_dirty: Cell::new(false),
             persist_state: Cell::new(PersistState::Unknown),
             warned_preview_only: Cell::new(false),
+            last_known_pose: Cell::new(None),
         })
     }
 
@@ -970,6 +977,7 @@ impl OpenVrSession {
             ((*self.chaperone_setup).get_working_standing_zero_pose_to_raw_tracking_pose)(&mut mat)
         };
         if ok && mat.is_finite() {
+            self.last_known_pose.set(Some(mat));
             return Some(mat);
         }
 
@@ -981,9 +989,10 @@ impl OpenVrSession {
             ((*self.chaperone_setup).get_working_standing_zero_pose_to_raw_tracking_pose)(&mut mat)
         };
         if ok_retry && mat.is_finite() {
+            self.last_known_pose.set(Some(mat));
             Some(mat)
         } else {
-            None
+            self.last_known_pose.get()
         }
     }
 
@@ -993,6 +1002,7 @@ impl OpenVrSession {
             ((*self.chaperone_setup).get_working_standing_zero_pose_to_raw_tracking_pose)(&mut mat)
         };
         if ok && mat.is_finite() {
+            self.last_known_pose.set(Some(mat));
             Some(mat)
         } else {
             None
@@ -1001,6 +1011,9 @@ impl OpenVrSession {
 
     #[inline]
     pub fn apply_working_standing_pose(&self, mat: &HmdMatrix34_t) {
+        if mat.is_finite() {
+            self.last_known_pose.set(Some(*mat));
+        }
         unsafe {
             ((*self.chaperone_setup).set_working_standing_zero_pose_to_raw_tracking_pose)(mat);
             ((*self.chaperone_setup).show_working_set_preview)();
@@ -1018,6 +1031,36 @@ impl OpenVrSession {
     /// `PersistState::PreviewFallback` keeps `ShowWorkingSetPreview` active without commit churn
     /// and retries automatically after a backoff (`15s -> 30s -> 60s`) so a transient full-disk
     /// failure never locks the session into preview-only mode permanently.
+    /// Checks `chaperone_info.vrchap` and automatically repairs it from `.nexashift.bak`
+    /// (or writes a minimal valid empty JSON if it was truncated to 0 bytes with no backup),
+    /// then reloads SteamVR's working copy.
+    pub fn repair_chaperone_if_broken(&self) -> bool {
+        let outcome = repair_chaperone_file_if_broken(MIN_FREE_BYTES_FOR_COMMIT);
+        match outcome {
+            ChaperoneRepairOutcome::RestoredFromBackup => {
+                unsafe {
+                    ((*self.chaperone_setup).revert_working_copy)();
+                }
+                self.working_set_synced.set(false);
+                write_stderr(
+                    b"nexashift: automatically restored empty/corrupted chaperone_info.vrchap from backup\n",
+                );
+                true
+            }
+            ChaperoneRepairOutcome::ResetFromEmpty => {
+                unsafe {
+                    ((*self.chaperone_setup).revert_working_copy)();
+                }
+                self.working_set_synced.set(false);
+                write_stderr(
+                    b"nexashift: automatically repaired 0-byte chaperone_info.vrchap (run SteamVR Room Setup to restore custom bounds)\n",
+                );
+                true
+            }
+            ChaperoneRepairOutcome::Healthy | ChaperoneRepairOutcome::Failed => false,
+        }
+    }
+
     pub fn commit_working_standing_pose(&self, mat: &HmdMatrix34_t) -> bool {
         let now_ns = self.clock.now_ns();
         let cur_state = self.persist_state.get();
@@ -1047,6 +1090,18 @@ impl OpenVrSession {
             }
         };
 
+        // Refuse to call CommitWorkingCopy when the disk is critically low on free space:
+        // SteamVR's CVRChaperoneServer opens chaperone_info.vrchap with truncate before writing,
+        // so a full-disk commit can silently leave a 0-byte file and break future reads.
+        if let Some(free_bytes) = query_chaperone_free_bytes()
+            && free_bytes < MIN_FREE_BYTES_FOR_COMMIT
+        {
+            enter_fallback(
+                b"nexashift[warn]: low free disk space (<1 MiB); skipping chaperone commit and keeping live preview active (will retry)\n",
+            );
+            return false;
+        }
+
         // `vrserver` can return success and update its in-memory working copy even when
         // persisting fails (e.g. `driver_oculus.vrchap` under Virtual Desktop, or a full disk).
         // Verify the live `chaperone_info.vrchap` stamp and readback before hiding preview.
@@ -1056,30 +1111,88 @@ impl OpenVrSession {
             );
             return false;
         };
+        if chap_before.1 == 0 {
+            if self.repair_chaperone_if_broken() {
+                // Re-read the stamp after automatic repair and keep live preview this tick;
+                // the next commit will verify and persist cleanly.
+                self.apply_working_standing_pose(mat);
+                return false;
+            }
+            enter_fallback(
+                b"nexashift[warn]: chaperone_info.vrchap is empty (0 bytes); keeping live preview active (run SteamVR Room Setup or restore chaperone_info.vrchap)\n",
+            );
+            return false;
+        }
 
-        let committed = unsafe {
-            ((*self.chaperone_setup).set_working_standing_zero_pose_to_raw_tracking_pose)(mat);
-            ((*self.chaperone_setup).commit_working_copy)(E_CHAPERONE_CONFIG_FILE_LIVE)
-        };
-        let persisted_ok = if committed {
-            let chap_after = query_chaperone_file_stamp();
-            let mut readback = HmdMatrix34_t::IDENTITY;
-            let ok = unsafe {
-                ((*self.chaperone_setup).revert_working_copy)();
-                ((*self.chaperone_setup).get_working_standing_zero_pose_to_raw_tracking_pose)(
-                    &mut readback,
-                )
+        // Snapshot valid chaperone_info.vrchap in memory (and update durable .nexashift.bak)
+        // before calling CommitWorkingCopy, so a race with a full disk can be rolled back
+        // immediately instead of leaving a 0-byte file on disk.
+        let mut chap_path = StackBuf::<600>::new();
+        let mut bak_path = StackBuf::<620>::new();
+        let have_chap_path = get_chaperone_file_path(&mut chap_path);
+        let have_bak_path = get_chaperone_backup_path(&mut bak_path);
+        let mut committed = false;
+        let mut persisted_ok = false;
+        let mut restored_after_truncation = false;
+
+        with_scratch_buffer(CHAPERONE_MAX_BYTES, |snapshot_buf| {
+            let snap_len = if have_chap_path {
+                read_file_exact_checked(chap_path.as_bytes(), snapshot_buf)
+                    .filter(|&n| is_plausible_chaperone_json(&snapshot_buf[..n]))
+            } else {
+                None
             };
-            chap_after.is_some()
-                && chap_after != Some(chap_before)
-                && ok
-                && readback.is_finite()
-                && (readback.m[0][3] - mat.m[0][3]).abs() <= 1e-4
-                && (readback.m[1][3] - mat.m[1][3]).abs() <= 1e-4
-                && (readback.m[2][3] - mat.m[2][3]).abs() <= 1e-4
-        } else {
-            false
-        };
+            if let Some(n) = snap_len
+                && have_bak_path
+            {
+                let _ = write_file_atomic(bak_path.as_bytes(), &snapshot_buf[..n]);
+            }
+
+            committed = unsafe {
+                ((*self.chaperone_setup).set_working_standing_zero_pose_to_raw_tracking_pose)(mat);
+                ((*self.chaperone_setup).commit_working_copy)(E_CHAPERONE_CONFIG_FILE_LIVE)
+            };
+
+            let chap_after = query_chaperone_file_stamp();
+            if matches!(chap_after, None | Some((_, 0))) {
+                // SteamVR truncated or removed chaperone_info.vrchap during commit: restore now.
+                if let Some(n) = snap_len
+                    && have_chap_path
+                {
+                    restored_after_truncation =
+                        write_file_atomic(chap_path.as_bytes(), &snapshot_buf[..n]);
+                }
+                if !restored_after_truncation {
+                    let _ = self.repair_chaperone_if_broken();
+                }
+                persisted_ok = false;
+                return;
+            }
+
+            if committed {
+                let mut readback = HmdMatrix34_t::IDENTITY;
+                let ok = unsafe {
+                    ((*self.chaperone_setup).revert_working_copy)();
+                    ((*self.chaperone_setup).get_working_standing_zero_pose_to_raw_tracking_pose)(
+                        &mut readback,
+                    )
+                };
+                persisted_ok = matches!(chap_after, Some(after) if after != chap_before && after.1 > 0)
+                    && ok
+                    && readback.is_finite()
+                    && (readback.m[0][3] - mat.m[0][3]).abs() <= 1e-4
+                    && (readback.m[1][3] - mat.m[1][3]).abs() <= 1e-4
+                    && (readback.m[2][3] - mat.m[2][3]).abs() <= 1e-4;
+                if persisted_ok
+                    && have_chap_path
+                    && have_bak_path
+                    && let Some(n) = read_file_exact_checked(chap_path.as_bytes(), snapshot_buf)
+                    && is_plausible_chaperone_json(&snapshot_buf[..n])
+                {
+                    let _ = write_file_atomic(bak_path.as_bytes(), &snapshot_buf[..n]);
+                }
+            }
+        });
 
         if persisted_ok {
             self.persist_state.set(PersistState::Supported);
@@ -1090,6 +1203,11 @@ impl OpenVrSession {
             self.dirty_uncommitted.set(false);
             self.working_set_synced.set(false);
             true
+        } else if restored_after_truncation {
+            enter_fallback(
+                b"nexashift[warn]: SteamVR truncated chaperone_info.vrchap during commit; restored backup automatically and keeping live preview active (will retry)\n",
+            );
+            false
         } else {
             enter_fallback(
                 b"nexashift[warn]: SteamVR failed to persist chaperone pose; keeping live preview active (will retry)\n",

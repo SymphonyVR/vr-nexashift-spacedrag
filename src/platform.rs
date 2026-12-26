@@ -393,6 +393,12 @@ mod imp {
             fInfoLevelId: i32,
             lpFileInformation: *mut Win32FileAttributeData,
         ) -> i32;
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
         fn CloseHandle(hObject: isize) -> i32;
         fn LoadLibraryW(lpLibFileName: *const u16) -> isize;
         fn GetProcAddress(hModule: isize, lpProcName: *const u8) -> *const c_void;
@@ -1200,14 +1206,44 @@ mod imp {
         None
     }
 
-    pub fn query_chaperone_file_stamp() -> Option<(u64, u64)> {
+    pub fn query_chaperone_free_bytes() -> Option<u64> {
         let mut file_buf = [0u8; 4096];
         let read_len = read_vrpath_file(&mut file_buf)?;
         let mut cfg_buf = [0u8; 512];
         let cfg = parse_vrpath_config(&file_buf[..read_len], &mut cfg_buf)?;
+        let mut dir_path = StackBuf::<520>::new();
+        if !dir_path.push_bytes(cfg) || !dir_path.push_cstr_end() {
+            return None;
+        }
+        let mut wide = [0u16; 520];
+        utf8_nul_to_utf16(dir_path.as_bytes(), &mut wide)?;
+        let mut free_avail = 0u64;
+        let mut total = 0u64;
+        let mut total_free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
+        };
+        if ok != 0 { Some(free_avail) } else { None }
+    }
+
+    pub fn get_chaperone_file_path(out: &mut StackBuf<600>) -> bool {
+        let mut file_buf = [0u8; 4096];
+        let Some(read_len) = read_vrpath_file(&mut file_buf) else {
+            return false;
+        };
+        let mut cfg_buf = [0u8; 512];
+        let Some(cfg) = parse_vrpath_config(&file_buf[..read_len], &mut cfg_buf) else {
+            return false;
+        };
+        out.clear();
+        out.push_bytes(cfg) && out.push_bytes(b"\\chaperone_info.vrchap")
+    }
+
+    pub fn query_chaperone_file_stamp() -> Option<(u64, u64)> {
         let mut chap_path = StackBuf::<600>::new();
-        let _ = chap_path.push_bytes(cfg);
-        let _ = chap_path.push_bytes(b"\\chaperone_info.vrchap\0");
+        if !get_chaperone_file_path(&mut chap_path) || !chap_path.push_cstr_end() {
+            return None;
+        }
         let mut wide = [0u16; 600];
         utf8_nul_to_utf16(chap_path.as_bytes(), &mut wide)?;
         let mut attr = Win32FileAttributeData::default();
@@ -1518,8 +1554,26 @@ mod imp {
         revents: i16,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct StatVfs {
+        f_bsize: usize,
+        f_frsize: usize,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_favail: u64,
+        f_fsid: usize,
+        f_flag: usize,
+        f_namemax: usize,
+        __f_spare: [i32; 6],
+    }
+
     #[link(name = "c")]
     unsafe extern "C" {
+        fn statvfs(path: *const u8, buf: *mut StatVfs) -> i32;
         fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
         fn _exit(status: i32) -> !;
         fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
@@ -1970,14 +2024,40 @@ mod imp {
         None
     }
 
-    pub fn query_chaperone_file_stamp() -> Option<(u64, u64)> {
+    pub fn query_chaperone_free_bytes() -> Option<u64> {
         let mut file_buf = [0u8; 4096];
         let read_len = read_vrpath_file(&mut file_buf)?;
         let mut cfg_buf = [0u8; 512];
         let cfg = parse_vrpath_config(&file_buf[..read_len], &mut cfg_buf)?;
+        let mut dir_path = StackBuf::<520>::new();
+        if !dir_path.push_bytes(cfg) || !dir_path.push_cstr_end() {
+            return None;
+        }
+        let mut st = StatVfs::default();
+        if unsafe { statvfs(dir_path.as_bytes().as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        Some(st.f_bavail.saturating_mul(st.f_frsize as u64))
+    }
+
+    pub fn get_chaperone_file_path(out: &mut StackBuf<600>) -> bool {
+        let mut file_buf = [0u8; 4096];
+        let Some(read_len) = read_vrpath_file(&mut file_buf) else {
+            return false;
+        };
+        let mut cfg_buf = [0u8; 512];
+        let Some(cfg) = parse_vrpath_config(&file_buf[..read_len], &mut cfg_buf) else {
+            return false;
+        };
+        out.clear();
+        out.push_bytes(cfg) && out.push_bytes(b"/chaperone_info.vrchap")
+    }
+
+    pub fn query_chaperone_file_stamp() -> Option<(u64, u64)> {
         let mut chap_path = StackBuf::<600>::new();
-        let _ = chap_path.push_bytes(cfg);
-        let _ = chap_path.push_bytes(b"/chaperone_info.vrchap\0");
+        if !get_chaperone_file_path(&mut chap_path) || !chap_path.push_cstr_end() {
+            return None;
+        }
         let fd = unsafe { open(chap_path.as_bytes().as_ptr(), O_RDONLY) };
         if fd < 0 {
             return None;
@@ -2153,6 +2233,119 @@ mod imp {
 
 pub const PATH_SEP: char = if cfg!(target_os = "windows") { '\\' } else { '/' };
 
+pub const CHAPERONE_MAX_BYTES: usize = 262_144;
+pub const MINIMAL_VALID_CHAPERONE_JSON: &[u8] =
+    b"{\n   \"jsonid\" : \"chaperone_info\",\n   \"universes\" : [],\n   \"version\" : 5\n}\n";
+
+/// Lightweight structural check so truncated or empty chaperone files never replace a valid backup.
+pub fn is_plausible_chaperone_json(data: &[u8]) -> bool {
+    let mut start = 0usize;
+    while start < data.len() && matches!(data[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+    }
+    let mut end = data.len();
+    while end > start && matches!(data[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        end -= 1;
+    }
+    let trimmed = &data[start..end];
+    if trimmed.len() < 2 || trimmed[0] != b'{' || trimmed[trimmed.len() - 1] != b'}' {
+        return false;
+    }
+    find_subslice(trimmed, b"\"chaperone_info\"").is_some()
+        || find_subslice(trimmed, b"\"universes\"").is_some()
+}
+
+pub fn get_chaperone_backup_path(out: &mut StackBuf<620>) -> bool {
+    let mut chap = StackBuf::<600>::new();
+    if !imp::get_chaperone_file_path(&mut chap) {
+        return false;
+    }
+    out.clear();
+    out.push_bytes(chap.as_bytes()) && out.push_bytes(b".nexashift.bak")
+}
+
+/// Atomically snapshots the current `chaperone_info.vrchap` into `chaperone_info.vrchap.nexashift.bak`
+/// only when it looks like valid chaperone JSON.
+pub fn backup_chaperone_file() -> bool {
+    let mut chap = StackBuf::<600>::new();
+    let mut bak = StackBuf::<620>::new();
+    if !imp::get_chaperone_file_path(&mut chap) || !get_chaperone_backup_path(&mut bak) {
+        return false;
+    }
+    let mut ok = false;
+    imp::with_scratch_buffer(CHAPERONE_MAX_BYTES, |buf| {
+        if let Some(n) = imp::read_file_exact_checked(chap.as_bytes(), buf)
+            && is_plausible_chaperone_json(&buf[..n])
+        {
+            ok = imp::write_file_atomic(bak.as_bytes(), &buf[..n]);
+        }
+    });
+    ok
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChaperoneRepairOutcome {
+    Healthy,
+    RestoredFromBackup,
+    ResetFromEmpty,
+    Failed,
+}
+
+/// Checks `chaperone_info.vrchap` and automatically repairs it if it was truncated to 0 bytes
+/// or corrupted: prefers a validated `.nexashift.bak` backup, and if no backup exists and the
+/// file is literally 0 bytes, writes a minimal valid empty `chaperone_info` JSON object.
+pub fn repair_chaperone_file_if_broken(min_free_bytes: u64) -> ChaperoneRepairOutcome {
+    let mut chap = StackBuf::<600>::new();
+    if !imp::get_chaperone_file_path(&mut chap) {
+        return ChaperoneRepairOutcome::Failed;
+    }
+    let Some((_, size)) = imp::query_chaperone_file_stamp() else {
+        return ChaperoneRepairOutcome::Failed;
+    };
+
+    let mut is_valid = false;
+    if size > 0 {
+        imp::with_scratch_buffer(CHAPERONE_MAX_BYTES, |buf| {
+            if let Some(n) = imp::read_file_exact_checked(chap.as_bytes(), buf)
+                && is_plausible_chaperone_json(&buf[..n])
+            {
+                is_valid = true;
+            }
+        });
+        if is_valid {
+            return ChaperoneRepairOutcome::Healthy;
+        }
+    }
+
+    if let Some(free) = imp::query_chaperone_free_bytes()
+        && free < min_free_bytes
+    {
+        return ChaperoneRepairOutcome::Failed;
+    }
+
+    let mut bak = StackBuf::<620>::new();
+    if get_chaperone_backup_path(&mut bak) {
+        let mut restored = false;
+        imp::with_scratch_buffer(CHAPERONE_MAX_BYTES, |buf| {
+            if let Some(n) = imp::read_file_exact_checked(bak.as_bytes(), buf)
+                && n > 0
+                && is_plausible_chaperone_json(&buf[..n])
+            {
+                restored = imp::write_file_atomic(chap.as_bytes(), &buf[..n]);
+            }
+        });
+        if restored {
+            return ChaperoneRepairOutcome::RestoredFromBackup;
+        }
+    }
+
+    if size == 0 && imp::write_file_atomic(chap.as_bytes(), MINIMAL_VALID_CHAPERONE_JSON) {
+        return ChaperoneRepairOutcome::ResetFromEmpty;
+    }
+
+    ChaperoneRepairOutcome::Failed
+}
+
 pub fn get_steamvr_config_dir(out: &mut StackBuf<520>) -> bool {
     let mut file_buf = [0u8; 4096];
     let Some(read_len) = imp::read_vrpath_file(&mut file_buf) else {
@@ -2169,10 +2362,10 @@ pub fn get_steamvr_config_dir(out: &mut StackBuf<520>) -> bool {
 pub use imp::{
     DynamicLibrary, MappedReadOnlyShm, MonotonicClock, ProcessWaitHandle, ReactiveWaiter, abort,
     command_line_has_flag, ensure_dir, exit_process, find_connected_vrserver_shm,
-    install_signal_handlers, is_vrserver_running, load_openvr_library, open_property_container_shm,
-    query_chaperone_file_stamp, query_process_stats, read_file_exact_checked,
-    resolve_action_manifest_path, resolve_vrmanifest_path, with_scratch_buffer, write_file_atomic,
-    write_stderr, write_stdout,
+    get_chaperone_file_path, install_signal_handlers, is_vrserver_running, load_openvr_library,
+    open_property_container_shm, query_chaperone_file_stamp, query_chaperone_free_bytes,
+    query_process_stats, read_file_exact_checked, resolve_action_manifest_path,
+    resolve_vrmanifest_path, with_scratch_buffer, write_file_atomic, write_stderr, write_stdout,
 };
 
 #[cfg(test)]
@@ -2184,6 +2377,20 @@ mod tests {
     fn windows_process_entry32w_size() {
         assert_eq!(core::mem::size_of::<imp::ProcessEntry32W>(), 568);
         assert_eq!(core::mem::size_of::<imp::MemoryBasicInformation>(), 48);
+    }
+
+    #[test]
+    fn validates_plausible_chaperone_json() {
+        assert!(is_plausible_chaperone_json(MINIMAL_VALID_CHAPERONE_JSON));
+        assert!(is_plausible_chaperone_json(
+            b"  { \"jsonid\": \"chaperone_info\", \"universes\": [] } \r\n"
+        ));
+        assert!(!is_plausible_chaperone_json(b""));
+        assert!(!is_plausible_chaperone_json(b"{"));
+        assert!(!is_plausible_chaperone_json(b"{ \"unrelated\": 1 }"));
+        assert!(!is_plausible_chaperone_json(
+            b"{ \"jsonid\": \"chaperone_info\", \"unterminated"
+        ));
     }
 
     #[test]

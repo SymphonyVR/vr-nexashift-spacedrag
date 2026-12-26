@@ -555,6 +555,7 @@ fn run_daemon(simd: SimdMath) -> i32 {
         print_err(format_args!("nexashift[warn]: auto-launch registration failed: "));
         print_openvr_error(e);
     }
+    let _ = session.repair_chaperone_if_broken();
     let startup_pose = session.get_working_standing_pose();
     let _ = session.sample_inputs(None, None, 0);
     let clock = MonotonicClock::new();
