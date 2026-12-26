@@ -5,9 +5,9 @@ use core::mem::{MaybeUninit, size_of};
 
 use crate::math::{HmdMatrix34_t, SimdMath, Vec3};
 use crate::platform::{
-    DynamicLibrary, MappedReadOnlyShm, ProcessWaitHandle, StackBuf, find_connected_vrserver_shm,
-    open_property_container_shm, query_chaperone_file_stamp, resolve_action_manifest_path,
-    resolve_vrmanifest_path, write_stderr,
+    DynamicLibrary, MappedReadOnlyShm, MonotonicClock, ProcessWaitHandle, StackBuf,
+    find_connected_vrserver_shm, open_property_container_shm, query_chaperone_file_stamp,
+    resolve_action_manifest_path, resolve_vrmanifest_path, write_stderr,
 };
 use crate::state::{Hand, HandInput, INVALID_DEVICE_INDEX, InputAction, InputFrame};
 
@@ -338,11 +338,22 @@ const ACTION_NAMES_NUL: [&[u8]; 5] = [
     b"/actions/main/in/reset_all\0",
 ];
 
+const PERSIST_RETRY_BACKOFF_NS: [u64; 3] = [
+    15_000_000_000,
+    30_000_000_000,
+    60_000_000_000,
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistState {
     Unknown,
     Supported,
-    Unsupported,
+    /// Persistence failed (e.g. read-only driver or transiently full disk); keep live preview
+    /// active and skip `CommitWorkingCopy` churn until `retry_after_ns`.
+    PreviewFallback {
+        backoff_stage: u8,
+        retry_after_ns: u64,
+    },
 }
 
 pub struct OpenVrSession {
@@ -356,6 +367,7 @@ pub struct OpenVrSession {
     action_set_main: u64,
     action_handles: [u64; 5],
     hmd_refresh_hz: f32,
+    clock: MonotonicClock,
     working_set_synced: Cell<bool>,
     dirty_uncommitted: Cell<bool>,
     bindings_dirty: Cell<bool>,
@@ -484,6 +496,7 @@ impl OpenVrSession {
             action_set_main,
             action_handles,
             hmd_refresh_hz,
+            clock: MonotonicClock::new(),
             working_set_synced: Cell::new(false),
             dirty_uncommitted: Cell::new(false),
             bindings_dirty: Cell::new(false),
@@ -599,7 +612,7 @@ impl OpenVrSession {
 
     #[inline]
     pub fn commit_persist_supported(&self) -> bool {
-        self.persist_state.get() != PersistState::Unsupported
+        !matches!(self.persist_state.get(), PersistState::PreviewFallback { .. })
     }
 
     fn query_openvr_digital_actions(
@@ -661,7 +674,7 @@ impl OpenVrSession {
                     VR_EVENT_CHAPERONE_DATA_HAS_CHANGED
                     | VR_EVENT_CHAPERONE_UNIVERSE_HAS_CHANGED
                     | VR_EVENT_CHAPERONE_ROOM_SETUP_COMMITTED => {
-                        if self.persist_state.get() != PersistState::Unsupported {
+                        if self.commit_persist_supported() {
                             self.working_set_synced.set(false);
                             self.dirty_uncommitted.set(false);
                         }
@@ -999,90 +1012,89 @@ impl OpenVrSession {
     /// Commits `mat` into SteamVR's live chaperone config and clears `showing_working_pid` so
     /// closing or killing the daemon never makes `vrserver` reload the pre-drag pose.
     ///
-    /// On runtimes where `vrserver` fails to persist (e.g. `driver_oculus.vrchap` returning
-    /// success without writing), a one-shot verification readback latches
-    /// `PersistState::Unsupported` and keeps `ShowWorkingSetPreview` active for the session
-    /// with zero further `CommitWorkingCopy` churn.
+    /// Every commit verifies persistence via `chaperone_info.vrchap` stamp and readback before
+    /// hiding the working-set preview. If SteamVR fails to persist at startup or mid-session
+    /// (e.g. `driver_oculus.vrchap` returning success without writing, or the disk filling up),
+    /// `PersistState::PreviewFallback` keeps `ShowWorkingSetPreview` active without commit churn
+    /// and retries automatically after a backoff (`15s -> 30s -> 60s`) so a transient full-disk
+    /// failure never locks the session into preview-only mode permanently.
     pub fn commit_working_standing_pose(&self, mat: &HmdMatrix34_t) -> bool {
-        match self.persist_state.get() {
-            PersistState::Unsupported => {
-                self.apply_working_standing_pose(mat);
-                false
-            }
-            PersistState::Supported => {
-                let committed = unsafe {
-                    ((*self.chaperone_setup).set_working_standing_zero_pose_to_raw_tracking_pose)(mat);
-                    ((*self.chaperone_setup).commit_working_copy)(E_CHAPERONE_CONFIG_FILE_LIVE)
-                };
-                if committed {
-                    unsafe {
-                        ((*self.chaperone_setup).hide_working_set_preview)();
-                    }
-                    self.dirty_uncommitted.set(false);
-                    self.working_set_synced.set(false);
-                }
-                committed
-            }
-            PersistState::Unknown => {
-                // `vrserver` can return success and update its in-memory working copy even when
-                // persisting fails (e.g. `driver_oculus.vrchap` under Virtual Desktop). Check the
-                // live `chaperone_info.vrchap` stamp so we never falsely latch `Supported`.
-                let Some(chap_before) = query_chaperone_file_stamp() else {
-                    self.persist_state.set(PersistState::Unsupported);
-                    self.apply_working_standing_pose(mat);
-                    if !self.warned_preview_only.get() {
-                        self.warned_preview_only.set(true);
-                        write_stderr(
-                            b"nexashift[warn]: chaperone_info.vrchap not present; keeping live preview active for this session\n",
-                        );
-                    }
-                    return false;
-                };
+        let now_ns = self.clock.now_ns();
+        let cur_state = self.persist_state.get();
+        if let PersistState::PreviewFallback { retry_after_ns, .. } = cur_state
+            && now_ns < retry_after_ns
+        {
+            self.apply_working_standing_pose(mat);
+            return false;
+        }
 
-                let committed = unsafe {
-                    ((*self.chaperone_setup).set_working_standing_zero_pose_to_raw_tracking_pose)(mat);
-                    ((*self.chaperone_setup).commit_working_copy)(E_CHAPERONE_CONFIG_FILE_LIVE)
-                };
-                let persisted_ok = if committed {
-                    let chap_after = query_chaperone_file_stamp();
-                    let mut readback = HmdMatrix34_t::IDENTITY;
-                    let ok = unsafe {
-                        ((*self.chaperone_setup).revert_working_copy)();
-                        ((*self.chaperone_setup).get_working_standing_zero_pose_to_raw_tracking_pose)(
-                            &mut readback,
-                        )
-                    };
-                    chap_after.is_some()
-                        && chap_after != Some(chap_before)
-                        && ok
-                        && readback.is_finite()
-                        && (readback.m[0][3] - mat.m[0][3]).abs() <= 1e-4
-                        && (readback.m[1][3] - mat.m[1][3]).abs() <= 1e-4
-                        && (readback.m[2][3] - mat.m[2][3]).abs() <= 1e-4
-                } else {
-                    false
-                };
-
-                if persisted_ok {
-                    self.persist_state.set(PersistState::Supported);
-                    unsafe {
-                        ((*self.chaperone_setup).hide_working_set_preview)();
-                    }
-                    self.dirty_uncommitted.set(false);
-                    self.working_set_synced.set(false);
-                    true
-                } else {
-                    self.persist_state.set(PersistState::Unsupported);
-                    self.apply_working_standing_pose(mat);
-                    if !self.warned_preview_only.get() {
-                        self.warned_preview_only.set(true);
-                        write_stderr(
-                            b"nexashift[warn]: SteamVR failed to persist chaperone pose; keeping live preview active for this session\n",
-                        );
-                    }
-                    false
+        let enter_fallback = |msg: &[u8]| {
+            let next_stage = match cur_state {
+                PersistState::PreviewFallback { backoff_stage, .. } => {
+                    backoff_stage.saturating_add(1).min((PERSIST_RETRY_BACKOFF_NS.len() - 1) as u8)
                 }
+                _ => 0,
+            };
+            let delay = PERSIST_RETRY_BACKOFF_NS[next_stage as usize];
+            self.persist_state.set(PersistState::PreviewFallback {
+                backoff_stage: next_stage,
+                retry_after_ns: now_ns.saturating_add(delay),
+            });
+            self.apply_working_standing_pose(mat);
+            if !self.warned_preview_only.get() {
+                self.warned_preview_only.set(true);
+                write_stderr(msg);
             }
+        };
+
+        // `vrserver` can return success and update its in-memory working copy even when
+        // persisting fails (e.g. `driver_oculus.vrchap` under Virtual Desktop, or a full disk).
+        // Verify the live `chaperone_info.vrchap` stamp and readback before hiding preview.
+        let Some(chap_before) = query_chaperone_file_stamp() else {
+            enter_fallback(
+                b"nexashift[warn]: chaperone_info.vrchap not present; keeping live preview active (will retry)\n",
+            );
+            return false;
+        };
+
+        let committed = unsafe {
+            ((*self.chaperone_setup).set_working_standing_zero_pose_to_raw_tracking_pose)(mat);
+            ((*self.chaperone_setup).commit_working_copy)(E_CHAPERONE_CONFIG_FILE_LIVE)
+        };
+        let persisted_ok = if committed {
+            let chap_after = query_chaperone_file_stamp();
+            let mut readback = HmdMatrix34_t::IDENTITY;
+            let ok = unsafe {
+                ((*self.chaperone_setup).revert_working_copy)();
+                ((*self.chaperone_setup).get_working_standing_zero_pose_to_raw_tracking_pose)(
+                    &mut readback,
+                )
+            };
+            chap_after.is_some()
+                && chap_after != Some(chap_before)
+                && ok
+                && readback.is_finite()
+                && (readback.m[0][3] - mat.m[0][3]).abs() <= 1e-4
+                && (readback.m[1][3] - mat.m[1][3]).abs() <= 1e-4
+                && (readback.m[2][3] - mat.m[2][3]).abs() <= 1e-4
+        } else {
+            false
+        };
+
+        if persisted_ok {
+            self.persist_state.set(PersistState::Supported);
+            self.warned_preview_only.set(false);
+            unsafe {
+                ((*self.chaperone_setup).hide_working_set_preview)();
+            }
+            self.dirty_uncommitted.set(false);
+            self.working_set_synced.set(false);
+            true
+        } else {
+            enter_fallback(
+                b"nexashift[warn]: SteamVR failed to persist chaperone pose; keeping live preview active (will retry)\n",
+            );
+            false
         }
     }
 

@@ -1123,9 +1123,9 @@ mod imp {
                 &mut written,
                 core::ptr::null_mut(),
             );
-            let _ = FlushFileBuffers(h);
+            let flushed = FlushFileBuffers(h) != 0;
             let _ = CloseHandle(h);
-            if ok == 0 || (written as usize) != data.len() {
+            if ok == 0 || (written as usize) != data.len() || !flushed {
                 let _ = DeleteFileW(wtmp.as_ptr());
                 return false;
             }
@@ -1899,9 +1899,9 @@ mod imp {
                 return false;
             }
             let n = write(fd, data.as_ptr().cast(), data.len());
-            let _ = fsync(fd);
+            let flushed = fsync(fd) == 0;
             let _ = close(fd);
-            if n < 0 || (n as usize) != data.len() {
+            if n < 0 || (n as usize) != data.len() || !flushed {
                 let _ = unlink(tmp.as_bytes().as_ptr());
                 return false;
             }
