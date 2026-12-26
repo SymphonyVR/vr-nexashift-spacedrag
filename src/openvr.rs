@@ -198,7 +198,7 @@ pub struct VR_IVRChaperoneSetup_FnTable {
     pub set_working_seated_zero_pose_to_raw_tracking_pose: *const c_void,
     pub set_working_standing_zero_pose_to_raw_tracking_pose:
         unsafe extern "system" fn(p_mat_standing_zero_pose_to_raw_tracking_pose: *const HmdMatrix34_t),
-    pub reload_from_disk: *const c_void,
+    pub reload_from_disk: unsafe extern "system" fn(config_file: i32),
     pub get_live_seated_zero_pose_to_raw_tracking_pose: *const c_void,
     pub export_live_to_buffer: *const c_void,
     pub import_from_buffer_to_working: *const c_void,
@@ -1039,6 +1039,7 @@ impl OpenVrSession {
         match outcome {
             ChaperoneRepairOutcome::RestoredFromBackup => {
                 unsafe {
+                    ((*self.chaperone_setup).reload_from_disk)(E_CHAPERONE_CONFIG_FILE_LIVE);
                     ((*self.chaperone_setup).revert_working_copy)();
                 }
                 self.working_set_synced.set(false);
@@ -1049,6 +1050,7 @@ impl OpenVrSession {
             }
             ChaperoneRepairOutcome::ResetFromEmpty => {
                 unsafe {
+                    ((*self.chaperone_setup).reload_from_disk)(E_CHAPERONE_CONFIG_FILE_LIVE);
                     ((*self.chaperone_setup).revert_working_copy)();
                 }
                 self.working_set_synced.set(false);
@@ -1161,6 +1163,11 @@ impl OpenVrSession {
                 {
                     restored_after_truncation =
                         write_file_atomic(chap_path.as_bytes(), &snapshot_buf[..n]);
+                    if restored_after_truncation {
+                        unsafe {
+                            ((*self.chaperone_setup).reload_from_disk)(E_CHAPERONE_CONFIG_FILE_LIVE);
+                        }
+                    }
                 }
                 if !restored_after_truncation {
                     let _ = self.repair_chaperone_if_broken();
