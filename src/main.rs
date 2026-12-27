@@ -447,9 +447,30 @@ fn run_probe(simd: SimdMath) -> i32 {
 }
 
 #[inline]
+fn sync_chaperone_events(
+    session: &OpenVrSession,
+    persistence: &mut PlayspacePersistenceController,
+    steamvr_quitting: &mut bool,
+) {
+    let ev = session.poll_events();
+    if ev.standing_zero_pose_reset {
+        persistence.on_external_reset();
+    } else if ev.chaperone_changed
+        && let Some(live) = session.get_working_standing_pose()
+    {
+        persistence.sync_external_pose(live);
+    }
+    if ev.should_quit {
+        *steamvr_quitting = true;
+    }
+}
+
+#[inline]
 fn handle_step_action(
     session: &OpenVrSession,
     persistence: &mut PlayspacePersistenceController,
+    steamvr_quitting: &mut bool,
+    was_dragging: bool,
     action: StepAction,
 ) {
     match action {
@@ -466,11 +487,16 @@ fn handle_step_action(
             }
         }
         StepAction::ResetPlayspace(kind) => {
-            if let Some(current) = session
-                .peek_working_standing_pose()
-                .or_else(|| session.get_working_standing_pose())
-            {
-                persistence.ensure_startup_pose(current);
+            if !was_dragging {
+                sync_chaperone_events(session, persistence, steamvr_quitting);
+                if *steamvr_quitting {
+                    return;
+                }
+            }
+            if let Some(current) = session.get_working_standing_pose() {
+                if !was_dragging {
+                    persistence.sync_external_pose(current);
+                }
                 if let Some((target, op)) =
                     persistence.reset_pose(current, kind, session.is_dashboard_visible())
                 {
@@ -589,8 +615,20 @@ fn run_daemon(simd: SimdMath) -> i32 {
             let now_ns = clock.now_ns();
             let frame =
                 session.sample_inputs(sm.active_device_hint(), shm_mgr.monitor_mut(), now_ns);
-            let action = sm.step_with(frame, || session.get_working_standing_pose());
-            handle_step_action(&session, &mut persistence, action);
+            let action = sm.step_with(frame, || {
+                let pose = session.get_working_standing_pose();
+                if let Some(m) = pose {
+                    persistence.sync_external_pose(m);
+                }
+                pose
+            });
+            handle_step_action(
+                &session,
+                &mut persistence,
+                &mut steamvr_quitting,
+                true,
+                action,
+            );
             if !sm.is_dragging() {
                 shm_mgr.on_drag_finished(&session, clock.now_ns());
             }
@@ -603,17 +641,22 @@ fn run_daemon(simd: SimdMath) -> i32 {
             WaitOutcome::Tick => {}
             WaitOutcome::Stop | WaitOutcome::ServerExited => break,
         }
-        if (tick & 63) == 0 && session.poll_should_quit() {
-            steamvr_quitting = true;
-            break;
+        if (tick & 63) == 0 {
+            sync_chaperone_events(&session, &mut persistence, &mut steamvr_quitting);
+            if steamvr_quitting {
+                break;
+            }
         }
         tick = tick.wrapping_add(1);
 
-        if persistence.has_pending_commit()
-            && let PersistOp::CommitNow(c) =
-                persistence.poll_deferred_commit(session.is_dashboard_visible())
-        {
-            session.commit_working_standing_pose(&c);
+        if persistence.has_pending_commit() && !session.is_dashboard_visible() {
+            sync_chaperone_events(&session, &mut persistence, &mut steamvr_quitting);
+            if steamvr_quitting {
+                break;
+            }
+            if let PersistOp::CommitNow(c) = persistence.poll_deferred_commit(false) {
+                session.commit_working_standing_pose(&c);
+            }
         }
 
         let now_ns = clock.now_ns();
@@ -626,8 +669,23 @@ fn run_daemon(simd: SimdMath) -> i32 {
             shm_mgr.monitor_mut(),
             now_ns,
         );
-        let action = sm.step_with(frame, || session.get_working_standing_pose());
-        handle_step_action(&session, &mut persistence, action);
+        let action = sm.step_with(frame, || {
+            let pose = session.get_working_standing_pose();
+            if let Some(m) = pose {
+                persistence.sync_external_pose(m);
+            }
+            pose
+        });
+        handle_step_action(
+            &session,
+            &mut persistence,
+            &mut steamvr_quitting,
+            false,
+            action,
+        );
+        if steamvr_quitting {
+            break;
+        }
     }
 
     if idle_timer_armed {

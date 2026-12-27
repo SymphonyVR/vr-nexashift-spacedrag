@@ -393,10 +393,28 @@ pub enum PersistOp {
     CommitNow(HmdMatrix34_t),
 }
 
+#[inline]
+fn poses_close(a: &HmdMatrix34_t, b: &HmdMatrix34_t, eps: f32) -> bool {
+    let mut r = 0;
+    while r < 3 {
+        let mut c = 0;
+        while c < 4 {
+            if (a.m[r][c] - b.m[r][c]).abs() > eps {
+                return false;
+            }
+            c += 1;
+        }
+        r += 1;
+    }
+    true
+}
+
 /// Tracks playspace preview and commit lifecycle so SteamVR's chaperone preview watchdog never
-/// snaps the user's position back on app close, without resetting the Dashboard mid-session.
+/// snaps the user's position back on app close, without resetting the Dashboard mid-session or
+/// overwriting external calibrations (e.g. Standable floor offsets or HMD recenters) on reset.
 pub struct PlayspacePersistenceController {
-    startup_pose: Option<HmdMatrix34_t>,
+    baseline_pose: Option<HmdMatrix34_t>,
+    last_our_pose: Option<HmdMatrix34_t>,
     last_preview_pose: Option<HmdMatrix34_t>,
     pending_commit: Option<HmdMatrix34_t>,
     ever_moved: bool,
@@ -406,7 +424,8 @@ impl PlayspacePersistenceController {
     #[inline]
     pub const fn new(startup_pose: Option<HmdMatrix34_t>) -> Self {
         Self {
-            startup_pose,
+            baseline_pose: startup_pose,
+            last_our_pose: None,
             last_preview_pose: None,
             pending_commit: None,
             ever_moved: false,
@@ -415,13 +434,51 @@ impl PlayspacePersistenceController {
 
     #[inline]
     pub fn ensure_startup_pose(&mut self, pose: HmdMatrix34_t) {
-        if self.startup_pose.is_none() && pose.is_finite() {
-            self.startup_pose = Some(pose);
+        if self.baseline_pose.is_none() && pose.is_finite() {
+            self.baseline_pose = Some(pose);
         }
     }
 
-    /// Computes a partial or full reset relative to `startup_pose` while keeping `current`'s
-    /// rotation matrix untouched. Returns `None` if already at the startup position on the
+    /// Reconciles our baseline with a freshly read live standing pose from SteamVR.
+    ///
+    /// Our own commits echo `VR_EVENT_CHAPERONE_DATA_HAS_CHANGED` with tiny float32 round-trip
+    /// noise (`~1e-7` m); those match `last_our_pose` within `1e-3` and keep `baseline_pose`.
+    /// Any larger difference came from an external source (e.g. Standable applying a SteamVR
+    /// floor offset, headset recenter, or Room Setup), so we adopt the new pose as our baseline
+    /// and discard stale offsets/pending commits instead of clobbering it later on reset or quit.
+    pub fn sync_external_pose(&mut self, live: HmdMatrix34_t) {
+        if !live.is_finite() {
+            return;
+        }
+        let expected = self.last_our_pose.or(self.baseline_pose);
+        match expected {
+            None => {
+                self.baseline_pose = Some(live);
+            }
+            Some(exp) if !poses_close(&live, &exp, 1e-3) => {
+                self.baseline_pose = Some(live);
+                self.last_our_pose = None;
+                self.last_preview_pose = None;
+                self.pending_commit = None;
+                self.ever_moved = false;
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Clears cached baseline/pending state after an explicit external standing-zero-pose reset
+    /// so the next read re-anchors cleanly against SteamVR's new origin.
+    #[inline]
+    pub fn on_external_reset(&mut self) {
+        self.baseline_pose = None;
+        self.last_our_pose = None;
+        self.last_preview_pose = None;
+        self.pending_commit = None;
+        self.ever_moved = false;
+    }
+
+    /// Computes a partial or full reset relative to `baseline_pose` while keeping `current`'s
+    /// rotation matrix untouched. Returns `None` if already at the baseline position on the
     /// requested axes (within `1e-5` m).
     pub fn reset_pose(
         &mut self,
@@ -429,29 +486,29 @@ impl PlayspacePersistenceController {
         kind: ResetKind,
         dashboard_visible: bool,
     ) -> Option<(HmdMatrix34_t, PersistOp)> {
-        let startup = self.startup_pose?;
+        let baseline = self.baseline_pose?;
         let mut target = current;
         let eps = 1e-5f32;
         let changed = match kind {
             ResetKind::Y => {
-                let diff = (target.m[1][3] - startup.m[1][3]).abs() > eps;
-                target.m[1][3] = startup.m[1][3];
+                let diff = (target.m[1][3] - baseline.m[1][3]).abs() > eps;
+                target.m[1][3] = baseline.m[1][3];
                 diff
             }
             ResetKind::Xz => {
-                let diff = (target.m[0][3] - startup.m[0][3]).abs() > eps
-                    || (target.m[2][3] - startup.m[2][3]).abs() > eps;
-                target.m[0][3] = startup.m[0][3];
-                target.m[2][3] = startup.m[2][3];
+                let diff = (target.m[0][3] - baseline.m[0][3]).abs() > eps
+                    || (target.m[2][3] - baseline.m[2][3]).abs() > eps;
+                target.m[0][3] = baseline.m[0][3];
+                target.m[2][3] = baseline.m[2][3];
                 diff
             }
             ResetKind::All => {
-                let diff = (target.m[0][3] - startup.m[0][3]).abs() > eps
-                    || (target.m[1][3] - startup.m[1][3]).abs() > eps
-                    || (target.m[2][3] - startup.m[2][3]).abs() > eps;
-                target.m[0][3] = startup.m[0][3];
-                target.m[1][3] = startup.m[1][3];
-                target.m[2][3] = startup.m[2][3];
+                let diff = (target.m[0][3] - baseline.m[0][3]).abs() > eps
+                    || (target.m[1][3] - baseline.m[1][3]).abs() > eps
+                    || (target.m[2][3] - baseline.m[2][3]).abs() > eps;
+                target.m[0][3] = baseline.m[0][3];
+                target.m[1][3] = baseline.m[1][3];
+                target.m[2][3] = baseline.m[2][3];
                 diff
             }
         };
@@ -462,16 +519,21 @@ impl PlayspacePersistenceController {
         if matches!(op, PersistOp::None) {
             self.last_preview_pose = Some(target);
         }
+        self.ever_moved = (target.m[0][3] - baseline.m[0][3]).abs() > eps
+            || (target.m[1][3] - baseline.m[1][3]).abs() > eps
+            || (target.m[2][3] - baseline.m[2][3]).abs() > eps;
         Some((target, op))
     }
 
     #[inline]
     pub fn on_preview_update(&mut self, mat: HmdMatrix34_t) {
+        self.last_our_pose = Some(mat);
         self.last_preview_pose = Some(mat);
         self.ever_moved = true;
     }
 
     pub fn on_drag_finished(&mut self, mat: HmdMatrix34_t, dashboard_visible: bool) -> PersistOp {
+        self.last_our_pose = Some(mat);
         self.last_preview_pose = None;
         self.ever_moved = true;
         if dashboard_visible {
@@ -501,6 +563,7 @@ impl PlayspacePersistenceController {
         if !dashboard_visible
             && let Some(mat) = self.pending_commit.take()
         {
+            self.last_our_pose = Some(mat);
             return PersistOp::CommitNow(mat);
         }
         PersistOp::None
@@ -514,20 +577,24 @@ impl PlayspacePersistenceController {
             .take()
             .or_else(|| self.last_preview_pose.take())
         {
+            self.last_our_pose = Some(mat);
             PersistOp::CommitNow(mat)
         } else {
             PersistOp::None
         }
     }
 
-    /// Restores the calibrated startup center only when SteamVR itself is shutting down.
+    /// Restores the current calibrated baseline center only when SteamVR itself is shutting down
+    /// and we still have an active offset relative to it.
     pub fn on_steamvr_quit(&mut self) -> PersistOp {
         self.pending_commit = None;
         self.last_preview_pose = None;
         if self.ever_moved
-            && let Some(startup) = self.startup_pose
+            && let Some(baseline) = self.baseline_pose
         {
-            PersistOp::CommitNow(startup)
+            self.last_our_pose = Some(baseline);
+            self.ever_moved = false;
+            PersistOp::CommitNow(baseline)
         } else {
             PersistOp::None
         }
@@ -1328,5 +1395,74 @@ mod tests {
 
         assert_eq!(server.live_pose, dragged_pose);
         assert_eq!(server.reloaded_from_disk_count, 0);
+    }
+
+    #[test]
+    fn external_floor_offset_is_preserved_across_drag_reset_y_and_quit() {
+        let startup = HmdMatrix34_t::IDENTITY;
+        let mut standable_floor = HmdMatrix34_t::IDENTITY;
+        standable_floor.m[0][3] = 0.596;
+        standable_floor.m[1][3] = -0.7708;
+        standable_floor.m[2][3] = 0.242;
+
+        let mut server = FakeVrServer::new(startup, 4242);
+        let mut ctrl = PlayspacePersistenceController::new(Some(startup));
+
+        // External tool (Standable) applies SteamVR floor offset after startup.
+        server.commit_and_hide(standable_floor);
+        ctrl.sync_external_pose(server.working_pose);
+
+        // User drags up +0.50m from Standable's floor offset.
+        let mut dragged = standable_floor;
+        dragged.m[1][3] += 0.50;
+        ctrl.on_preview_update(dragged);
+        let op = ctrl.on_drag_finished(dragged, false);
+        server.dispatch_op(op);
+
+        // Our own commit echoes back with tiny float32 round-trip noise (~1e-6m).
+        let mut echoed = dragged;
+        echoed.m[2][3] += 1.5e-6;
+        ctrl.sync_external_pose(echoed);
+
+        // Reset Y must restore Standable's -0.7708 floor offset, NOT startup Y=0.0.
+        let (target, reset_op) = ctrl
+            .reset_pose(echoed, ResetKind::Y, false)
+            .expect("Y differs from Standable baseline");
+        assert!((target.m[1][3] - standable_floor.m[1][3]).abs() < 1e-6);
+        assert_eq!(reset_op, PersistOp::CommitNow(target));
+
+        // Repeating Reset Y is a no-op, and SteamVR quit does not overwrite Standable's floor.
+        assert!(ctrl.reset_pose(target, ResetKind::Y, false).is_none());
+        assert_eq!(ctrl.on_steamvr_quit(), PersistOp::None);
+    }
+
+    #[test]
+    fn external_recenter_and_reset_event_clear_stale_baseline_and_pending_commit() {
+        let mut ctrl = PlayspacePersistenceController::new(Some(HmdMatrix34_t::IDENTITY));
+        let mut dragged = HmdMatrix34_t::IDENTITY;
+        dragged.m[1][3] = 0.85;
+        ctrl.on_preview_update(dragged);
+        assert_eq!(ctrl.on_drag_finished(dragged, true), PersistOp::None);
+        assert!(ctrl.has_pending_commit());
+
+        // External chaperone update (e.g. Pico recenter / Standable) arrives while Dashboard open.
+        let mut recentered = HmdMatrix34_t::IDENTITY;
+        recentered.m[0][3] = 2.22;
+        recentered.m[1][3] = -0.566;
+        recentered.m[2][3] = 0.305;
+        ctrl.sync_external_pose(recentered);
+        assert!(!ctrl.has_pending_commit());
+        assert!(ctrl.reset_pose(recentered, ResetKind::Y, false).is_none());
+        assert_eq!(ctrl.on_steamvr_quit(), PersistOp::None);
+
+        // Explicit external StandingZeroPoseReset clears cached baseline for re-anchor.
+        ctrl.on_preview_update(dragged);
+        let _ = ctrl.on_drag_finished(dragged, true);
+        ctrl.on_external_reset();
+        assert!(!ctrl.has_pending_commit());
+        assert!(ctrl.reset_pose(recentered, ResetKind::All, false).is_none());
+        ctrl.ensure_startup_pose(recentered);
+        assert!(ctrl.reset_pose(recentered, ResetKind::Y, false).is_none());
+        assert_eq!(ctrl.on_steamvr_quit(), PersistOp::None);
     }
 }

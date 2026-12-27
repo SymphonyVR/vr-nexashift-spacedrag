@@ -349,6 +349,13 @@ const PERSIST_RETRY_BACKOFF_NS: [u64; 3] = [
     60_000_000_000,
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PolledEvents {
+    pub should_quit: bool,
+    pub chaperone_changed: bool,
+    pub standing_zero_pose_reset: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistState {
     Unknown,
@@ -662,16 +669,16 @@ impl OpenVrSession {
         (err, results)
     }
 
-    pub fn poll_should_quit(&self) -> bool {
+    pub fn poll_events(&self) -> PolledEvents {
         let mut event = MaybeUninit::<VREvent_t>::zeroed();
         let event_size = size_of::<VREvent_t>() as u32;
-        let mut should_quit = false;
+        let mut out = PolledEvents::default();
         unsafe {
             while ((*self.vr_system).poll_next_event)(event.as_mut_ptr(), event_size) {
                 let ev = event.assume_init();
                 match ev.event_type {
                     VR_EVENT_QUIT => {
-                        should_quit = true;
+                        out.should_quit = true;
                     }
                     VR_EVENT_CHAPERONE_TEMP_DATA_HAS_CHANGED => {
                         if !self.dirty_uncommitted.get() {
@@ -684,11 +691,13 @@ impl OpenVrSession {
                         if self.commit_persist_supported() {
                             self.working_set_synced.set(false);
                             self.dirty_uncommitted.set(false);
+                            out.chaperone_changed = true;
                         }
                     }
                     VR_EVENT_STANDING_ZERO_POSE_RESET => {
                         self.working_set_synced.set(false);
                         self.dirty_uncommitted.set(false);
+                        out.standing_zero_pose_reset = true;
                     }
                     VR_EVENT_INPUT_BINDING_LOAD_SUCCESSFUL
                     | VR_EVENT_INPUT_ACTION_MANIFEST_RELOADED
@@ -699,7 +708,12 @@ impl OpenVrSession {
                 }
             }
         }
-        should_quit
+        out
+    }
+
+    #[inline]
+    pub fn poll_should_quit(&self) -> bool {
+        self.poll_events().should_quit
     }
 
     #[inline]
@@ -1145,10 +1159,20 @@ impl OpenVrSession {
                 None
             };
 
+            // Sync working copy if stale so CommitWorkingCopy never overwrites live chaperone
+            // bounds/seated pose with an outdated buffer, and preview before committing so
+            // SteamVR sees matching live origin instead of firing VREvent_StandingZeroPoseReset
+            // into clients like Standable.
             committed = unsafe {
+                if !self.working_set_synced.get() {
+                    ((*self.chaperone_setup).revert_working_copy)();
+                }
                 ((*self.chaperone_setup).set_working_standing_zero_pose_to_raw_tracking_pose)(mat);
+                ((*self.chaperone_setup).show_working_set_preview)();
                 ((*self.chaperone_setup).commit_working_copy)(E_CHAPERONE_CONFIG_FILE_LIVE)
             };
+            self.working_set_synced.set(true);
+            self.dirty_uncommitted.set(true);
 
             let chap_after = query_chaperone_file_stamp();
             if matches!(chap_after, None | Some((_, 0))) {
